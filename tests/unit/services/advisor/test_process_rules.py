@@ -620,7 +620,7 @@ def test_lone_candidate_allowed_needs_strong_regulation_single() -> None:
     )
 
 
-def test_cycle_prompt_p7_prices_candidates_and_forbids_padding() -> None:
+def test_cycle_prompt_p8_prices_candidates_and_forbids_padding() -> None:
     candidates = (
         CycleCandidate(
             fixture_id=7,
@@ -676,7 +676,19 @@ def test_cycle_prompt_p7_prices_candidates_and_forbids_padding() -> None:
     assert second["n"] == 0
     assert second["detail"] is None
     assert "first_odd" not in second["price"]
-    assert PROMPT_VERSION == "p7"
+    assert PROMPT_VERSION == "p8"
+    assert "wait or reject" not in prompt
+    assert (
+        "decide wait, not reject. The price, an attacking "
+        "substitute, or a later cycle can still change the state."
+    ) in prompt
+    assert "minutes_left is greater than 7 in regulation" in prompt
+    assert "greater than 10 in extra time" in prompt
+    assert "minute 90 minus the last regulation entry minute 83" in prompt
+    assert "minute 120 minus the last extra-time entry minute 110" in prompt
+    assert (
+        "reject only when minutes_left is equal to that cutoff or smaller"
+    ) in prompt
     assert "below 1.50" in prompt
     assert "1.80 or higher" in prompt
     assert "never a favourite code" in prompt

@@ -1,4 +1,4 @@
-"""Prompt for one sandbox cycle. Version p7: no regulation state prior.
+"""Prompt for one sandbox cycle. Version p8: a short break-even waits.
 
 Odds are context, not an output.
 """
@@ -20,11 +20,21 @@ from predictor.services.advisor.domain import (
     LLM_SHORT_ODD_AFTER_MINUTE,
     LLM_SINGLE_MIN_ODD,
     LLM_WEAK_FAVORITE_ODD,
+    MAX_MINUTE_REGULATION,
     MIN_ANALYSIS_ODD,
     QUOTE_MAX_AGE,
 )
 
-PROMPT_VERSION = "p7"
+PROMPT_VERSION = "p8"
+
+# minutes_left counts to these period ends. A match drops out of later cycles
+# once the clock passes the last entry minute, so a short break-even still
+# waits while a later cycle can see it.
+_REGULATION_END = 90
+_EXTRA_END = 120
+_MAX_MINUTE_EXTRA = 110
+_REGULATION_WAIT = _REGULATION_END - MAX_MINUTE_REGULATION
+_EXTRA_WAIT = _EXTRA_END - _MAX_MINUTE_EXTRA
 
 _PCT = Decimal("1")
 _HUNDRED = Decimal("100")
@@ -104,7 +114,17 @@ def _instructions(*, min_combined_odd: Decimal, max_legs: int) -> str:
             f"estimated_probability x odd x {keep} is at least 1. A single in "
             "a cycle with two or more candidates, or a single below that "
             "value, rejects the whole reply. When one of two candidates is "
-            "weak, do not bet the other alone: wait or reject. A coupon is "
+            "weak, do not bet the other alone. If estimated_probability is "
+            "below breakeven_pair_leg_pct, or below breakeven_single_pct "
+            "when the candidate is alone, and minutes_left is greater than "
+            f"{_REGULATION_WAIT} in regulation or greater than {_EXTRA_WAIT} "
+            "in extra time, decide wait, not reject. The price, an attacking "
+            "substitute, or a later cycle can still change the state. Those "
+            f"cutoffs are minute {_REGULATION_END} minus the last regulation "
+            f"entry minute {MAX_MINUTE_REGULATION}, and minute {_EXTRA_END} "
+            f"minus the last extra-time entry minute {_MAX_MINUTE_EXTRA}. "
+            "reject only when minutes_left is equal to that cutoff or "
+            "smaller, because a later cycle will not see the match. A coupon is "
             "accepted only when the product of its database odds is at least "
             f"{floor}; legs from different periods may share a coupon.",
             "Candidates were already filtered: at most "
