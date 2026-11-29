@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from predictor.constants import (
+    CLAIMABLE_ENDPOINTS,
     CURSOR_KINDS,
     DICTIONARY_ENDPOINTS,
     ERROR_RETRY_BASE_BACKOFF_SECONDS,
@@ -158,6 +159,53 @@ async def requeue_orphans(session: AsyncSession) -> int:
         .returning(EtlTask.id)
     )
     return len(list(result.scalars().all()))
+
+
+async def close_unclaimable_tasks(session: AsyncSession) -> int:
+    """Close open rows no claimer selects.
+
+    An unknown endpoint stays pending forever. So does a ``/fixtures`` row
+    that is neither a day, a fixture id, nor the live=all poll. An old one
+    freezes historical enqueue.
+    """
+    _require_transaction(session, "close unclaimable")
+    now = datetime.now(UTC)
+    open_status = EtlTask.status.in_(tuple(OPEN_ETL_STATUSES))
+    no_cursor = EtlTask.cursor_kind.is_(None)
+    unknown = await session.execute(
+        update(EtlTask)
+        .where(
+            no_cursor,
+            open_status,
+            EtlTask.endpoint.not_in(tuple(CLAIMABLE_ENDPOINTS)),
+        )
+        .values(
+            status="not_supported",
+            last_error="unclaimable_endpoint",
+            updated_at=now,
+            completed_at=now,
+        )
+        .returning(EtlTask.id)
+    )
+    malformed = await session.execute(
+        update(EtlTask)
+        .where(
+            no_cursor,
+            open_status,
+            EtlTask.endpoint == "/fixtures",
+            EtlTask.fixture_id.is_(None),
+            EtlTask.day_utc.is_(None),
+            ~EtlTask.params.contains({"live": "all"}),
+        )
+        .values(
+            status="permanent_error",
+            last_error="missing_fixture_id",
+            updated_at=now,
+            completed_at=now,
+        )
+        .returning(EtlTask.id)
+    )
+    return len(list(unknown.scalars().all())) + len(list(malformed.scalars().all()))
 
 
 async def ensure_dictionary_tasks(session: AsyncSession) -> None:

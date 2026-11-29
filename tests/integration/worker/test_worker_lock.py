@@ -108,8 +108,8 @@ async def test_restart_requeues_in_progress_without_http() -> None:
                 select(EtlTask).where(EtlTask.cursor_kind == "backfill")
             )
         assert orphan is not None
-        assert orphan.status == "pending"
-        assert orphan.last_error == "orphaned_in_progress"
+        assert orphan.status == "not_supported"
+        assert orphan.last_error == "unclaimable_endpoint"
         assert cursor is not None
         assert cursor.params.get("last_complete") == "2026-09-01"
         assert cursor.params.get("next_day") == "2026-08-31"

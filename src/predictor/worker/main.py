@@ -33,6 +33,7 @@ from predictor.services.ingest.odds_refresh_drain import (
 from predictor.services.lock import LockBusyError, WriterLock, lock_busy_message
 from predictor.services.operator_bets import settle_open_from_engine
 from predictor.services.queue import (
+    close_unclaimable_tasks,
     complete_stored_player_profiles,
     complete_stored_venues,
     ensure_cursors,
@@ -83,6 +84,14 @@ async def run_locked_loop(
         async with session_factory() as session, session.begin():
             run_id = await record_run_start(session, settings, lock)
             await requeue_orphans(session)
+            closed = await close_unclaimable_tasks(session)
+            if closed:
+                log_json(
+                    logging.INFO,
+                    service="worker",
+                    event="unclaimable_tasks_closed",
+                    count=closed,
+                )
             await ensure_cursors(session)
             await ensure_dictionary_tasks(session)
             await complete_stored_player_profiles(session)

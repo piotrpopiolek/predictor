@@ -24,6 +24,7 @@ from predictor.services.queue import (
     claim_urgent_odds_task,
     claim_urgent_predictions_task,
     close_stale_prematch_enrichment,
+    close_unclaimable_tasks,
     complete_task,
     enqueue_fixture_followups,
     ensure_cursors,
@@ -158,6 +159,61 @@ async def test_requeue_orphans_and_claim_skips_cursors() -> None:
         assert done.status == "complete"
         assert done.completed_at is not None
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_close_unclaimable_tasks_leaves_real_fixture_work() -> None:
+    settings = load_settings()
+    engine = make_async_engine(settings)
+    factory = make_session_factory(engine)
+    unknown = f"/w9/orphan-{uuid.uuid4().hex[:8]}"
+    probe = f"probe-{uuid.uuid4().hex[:8]}"
+    try:
+        async with factory() as session, session.begin():
+            session.add(EtlTask(endpoint=unknown, params={}, status="pending"))
+            session.add(
+                EtlTask(
+                    endpoint="/fixtures",
+                    params={"id": 9_001_001, "probe": probe},
+                    status="pending",
+                )
+            )
+            session.add(
+                EtlTask(
+                    endpoint="/fixtures",
+                    params={"live": "all", "probe": probe},
+                    status="pending",
+                )
+            )
+        async with factory() as session, session.begin():
+            closed = await close_unclaimable_tasks(session)
+            assert closed >= 2
+        async with factory() as session:
+            junk = await session.scalar(
+                select(EtlTask).where(EtlTask.endpoint == unknown)
+            )
+            malformed = await session.scalar(
+                select(EtlTask).where(
+                    EtlTask.params.contains({"probe": probe, "id": 9_001_001})
+                )
+            )
+            live = await session.scalar(
+                select(EtlTask).where(
+                    EtlTask.params.contains({"probe": probe, "live": "all"})
+                )
+            )
+        assert junk is not None and junk.status == "not_supported"
+        assert junk.last_error == "unclaimable_endpoint"
+        assert malformed is not None and malformed.status == "permanent_error"
+        assert malformed.last_error == "missing_fixture_id"
+        assert live is not None and live.status == "pending"
+    finally:
+        async with factory() as session, session.begin():
+            await session.execute(delete(EtlTask).where(EtlTask.endpoint == unknown))
+            await session.execute(
+                delete(EtlTask).where(EtlTask.params.contains({"probe": probe}))
+            )
         await engine.dispose()
 
 

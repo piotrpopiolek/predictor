@@ -204,3 +204,21 @@ DICTIONARY_ENDPOINTS: tuple[str, ...] = (
     "/odds/bets",
     "/odds/live/bets",
 )
+
+# Endpoints a worker claimer can select. An open row outside this set never runs.
+CLAIMABLE_ENDPOINTS: frozenset[str] = frozenset(
+    (
+        *DICTIONARY_ENDPOINTS,
+        *GLOBAL_ENDPOINT_ORDER,
+        *LOOKUP_WITHOUT_HTTP,
+        "/fixtures",
+        "/fixtures/statistics",
+        "/fixtures/headtohead",
+        "/fixtures/rounds",
+        "/predictions",
+        "/odds",
+        "/odds/live",
+        "/odds/mapping",
+        "/injuries",
+    )
+)
