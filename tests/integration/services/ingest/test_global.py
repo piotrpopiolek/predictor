@@ -1530,16 +1530,12 @@ async def test_standings_reopen_only_for_a_league_playing_today() -> None:
                 )
             )
             await session.execute(
-                delete(Standing).where(
-                    Standing.league_id.in_((playing, quiet, fresh))
-                )
+                delete(Standing).where(Standing.league_id.in_((playing, quiet, fresh)))
             )
             await session.execute(
                 delete(Fixture).where(Fixture.id.in_((9009301, 9009302)))
             )
-            await session.execute(
-                delete(Team).where(Team.id.in_((900033, 900034)))
-            )
+            await session.execute(delete(Team).where(Team.id.in_((900033, 900034))))
             await session.execute(
                 delete(League).where(League.id.in_((playing, quiet, fresh)))
             )
