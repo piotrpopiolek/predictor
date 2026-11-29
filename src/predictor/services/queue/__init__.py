@@ -51,6 +51,7 @@ from predictor.services.queue.global_catalog import (
     enqueue_player_facts,
     enqueue_player_profile_if_needed,
     requeue_stale_global,
+    requeue_standings_playing_today,
     skip_reconstructable_lookups,
 )
 from predictor.services.queue.live import (
@@ -134,6 +135,7 @@ __all__ = [
     "claim_global_task",
     "claim_live_global_task",
     "requeue_stale_global",
+    "requeue_standings_playing_today",
     "skip_reconstructable_lookups",
     "enqueue_fixture_followups",
 ]

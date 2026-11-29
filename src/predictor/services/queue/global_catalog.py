@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from typing import cast as cast_type
 
-from sqlalchemy import Integer, cast, func, select, update
+from sqlalchemy import Integer, and_, cast, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from predictor.constants import (
     GLOBAL_ENDPOINT_ORDER,
+    IN_PLAY_FIXTURE_STATUSES,
     LOOKUP_WITHOUT_HTTP,
     STALE_GLOBAL_ENDPOINTS,
     TOP_PLAYER_ENDPOINTS,
 )
 from predictor.models.catalog import Player
 from predictor.models.etl import EtlTask
-from predictor.models.fixtures import Team, Venue
+from predictor.models.fixtures import Fixture, Team, Venue
+from predictor.models.seasonal import Standing
 from predictor.services.queue.core import (
     _claim_endpoint,
     _claim_endpoint_rows,
@@ -209,6 +211,57 @@ async def claim_live_global_task(
         if task is not None:
             return task
     return None
+
+
+async def requeue_standings_playing_today(session: AsyncSession, now: datetime) -> int:
+    """Reopen today's leagues when their table was stored on an earlier UTC day.
+
+    One ``/standings`` call per playing league. A league with no match today
+    stays complete. A table already stamped today stays complete.
+    """
+    _require_transaction(session, "requeue standings playing today")
+    stamp = now.astimezone(UTC)
+    start = stamp.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+    league_id = cast(EtlTask.params["league"].astext, Integer)
+    season = cast(EtlTask.params["season"].astext, Integer)
+    playing = (
+        select(Fixture.id)
+        .where(Fixture.league_id == league_id)
+        .where(Fixture.season == season)
+        .where(
+            or_(
+                Fixture.status_short.in_(tuple(IN_PLAY_FIXTURE_STATUSES)),
+                and_(Fixture.date >= start, Fixture.date < end),
+            )
+        )
+        .exists()
+    )
+    fresh = (
+        select(Standing.id)
+        .where(Standing.league_id == league_id)
+        .where(Standing.season == season)
+        .where(Standing.api_update >= start)
+        .exists()
+    )
+    result = await session.execute(
+        update(EtlTask)
+        .where(EtlTask.endpoint == "/standings")
+        .where(EtlTask.status == "complete")
+        .where(EtlTask.cursor_kind.is_(None))
+        .where(or_(EtlTask.completed_at.is_(None), EtlTask.completed_at < start))
+        .where(playing)
+        .where(~fresh)
+        .values(
+            status="pending",
+            completed_at=None,
+            last_error=None,
+            updated_at=stamp,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    updated = cast_type(CursorResult[Any], result)
+    return int(updated.rowcount or 0)
 
 
 async def requeue_stale_global(session: AsyncSession, now: datetime) -> int:

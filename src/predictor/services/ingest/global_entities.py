@@ -77,6 +77,7 @@ from predictor.services.queue import (
     enqueue_player_profile_if_needed,
     ensure_param_task,
     requeue_stale_global,
+    requeue_standings_playing_today,
     skip_reconstructable_lookups,
 )
 
@@ -175,6 +176,7 @@ class GlobalIngest:
     async def _requeue_stale(self) -> None:
         async with self._session_factory() as session, session.begin():
             await requeue_stale_global(session, self._now())
+            await requeue_standings_playing_today(session, self._now())
 
     async def _skip_lookups(self) -> None:
         async with self._session_factory() as session, session.begin():
@@ -185,6 +187,8 @@ class GlobalIngest:
     ) -> bool:
         if not needles or not self._quota_left():
             return False
+        async with self._session_factory() as session, session.begin():
+            await requeue_standings_playing_today(session, self._now())
         task_id = await self._claim_scoped_id(needles)
         if task_id is None:
             return False
@@ -285,7 +289,10 @@ class GlobalIngest:
                 merged = dict(task.params)
                 merged.update(extra)
                 more_players = endpoint == "/players" and current < total and total > 0
-                if more_players:
+                if endpoint == "/standings" and int(extra.get("count") or 0) == 0:
+                    merged["reason"] = "empty_standings"
+                    status = "coverage_empty"
+                elif more_players:
                     merged["page"] = current + 1
                     status = "pending"
                 else:

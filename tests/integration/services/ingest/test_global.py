@@ -17,7 +17,7 @@ from predictor.constants import (
     TEAM_STATS_SENTINEL_DATE,
     TOP_PLAYER_ENDPOINTS,
 )
-from predictor.models.catalog import Coach, LeagueSeason, Player
+from predictor.models.catalog import Coach, League, LeagueSeason, Player
 from predictor.models.catalog_rest import CoachCareer, Sidelined, Transfer, Trophy
 from predictor.models.etl import EtlTask
 from predictor.models.fixtures import Fixture, Team, Venue
@@ -44,6 +44,7 @@ from predictor.services.queue import (
     ensure_cursors,
     ensure_param_task,
     requeue_stale_global,
+    requeue_standings_playing_today,
 )
 
 
@@ -1329,6 +1330,39 @@ async def test_coverage_false_and_empty_are_terminal() -> None:
         assert task is not None
         assert task.status == "coverage_empty"
         assert any(p.startswith("/standings") for p in paths)
+        await client.aclose()
+
+        await _reset_w8(factory)
+        await _seed(factory)
+        paths = []
+        client = _client(
+            settings,
+            httpx.MockTransport(
+                _router(
+                    paths,
+                    standings=[
+                        {
+                            "league": {
+                                "id": LEAGUE_ID,
+                                "name": "Premier League",
+                                "country": "England",
+                                "season": SEASON,
+                                "standings": [],
+                            }
+                        }
+                    ],
+                )
+            ),
+        )
+        ingest = GlobalIngest(client, factory, now_fn=lambda: NOW, per_tick=1)
+        await ingest.refresh_pending()
+        async with factory() as session:
+            task = await session.scalar(
+                select(EtlTask).where(EtlTask.endpoint == "/standings")
+            )
+        assert task is not None
+        assert task.status == "coverage_empty"
+        assert task.params.get("reason") == "empty_standings"
     finally:
         if client is not None:
             await client.aclose()
@@ -1388,4 +1422,90 @@ async def test_stale_global_stays_complete_while_draining() -> None:
         assert task.status == "complete"
         assert task.completed_at == NOW - timedelta(days=1)
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_standings_reopen_only_for_a_league_playing_today() -> None:
+    settings = load_settings()
+    engine = make_async_engine(settings)
+    factory = make_session_factory(engine)
+    playing = 900039
+    quiet = 900040
+    try:
+        async with factory() as session, session.begin():
+            session.add(League(id=playing, name="Playing"))
+            session.add(League(id=quiet, name="Quiet"))
+            session.add(Team(id=900033, name="Home"))
+            session.add(Team(id=900034, name="Away"))
+            await session.flush()
+            session.add(
+                Fixture(
+                    id=9009301,
+                    league_id=playing,
+                    season=SEASON,
+                    home_team_id=900033,
+                    away_team_id=900034,
+                    date=NOW,
+                    status_short="2H",
+                )
+            )
+            session.add(
+                Standing(
+                    league_id=playing,
+                    season=SEASON,
+                    group_name="",
+                    rank=1,
+                    team_id=900033,
+                    api_update=NOW - timedelta(days=1),
+                )
+            )
+            session.add(
+                EtlTask(
+                    endpoint="/standings",
+                    params={"league": playing, "season": SEASON},
+                    status="complete",
+                    completed_at=NOW - timedelta(days=1),
+                )
+            )
+            session.add(
+                EtlTask(
+                    endpoint="/standings",
+                    params={"league": quiet, "season": SEASON},
+                    status="complete",
+                    completed_at=NOW - timedelta(days=1),
+                )
+            )
+        async with factory() as session, session.begin():
+            count = await requeue_standings_playing_today(session, NOW)
+            rows = list(
+                await session.scalars(
+                    select(EtlTask).where(
+                        EtlTask.endpoint == "/standings",
+                        EtlTask.params["league"].astext.in_(
+                            (str(playing), str(quiet))
+                        ),
+                    )
+                )
+            )
+        by_league = {int(task.params["league"]): task.status for task in rows}
+        assert count == 1
+        assert by_league[playing] == "pending"
+        assert by_league[quiet] == "complete"
+    finally:
+        async with factory() as session, session.begin():
+            await session.execute(
+                delete(EtlTask).where(
+                    EtlTask.endpoint == "/standings",
+                    EtlTask.params["league"].astext.in_((str(playing), str(quiet))),
+                )
+            )
+            await session.execute(
+                delete(Standing).where(Standing.league_id.in_((playing, quiet)))
+            )
+            await session.execute(delete(Fixture).where(Fixture.id == 9009301))
+            await session.execute(
+                delete(Team).where(Team.id.in_((900033, 900034)))
+            )
+            await session.execute(delete(League).where(League.id.in_((playing, quiet))))
         await engine.dispose()
