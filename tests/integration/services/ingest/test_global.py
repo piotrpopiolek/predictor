@@ -1298,10 +1298,13 @@ async def test_coverage_false_and_empty_are_terminal() -> None:
         await ingest.refresh_pending()
         async with factory() as session:
             task = await session.scalar(
-                select(EtlTask).where(EtlTask.endpoint == "/standings")
+                select(EtlTask).where(
+                    EtlTask.endpoint == "/standings",
+                    EtlTask.params["league"].as_integer() == LEAGUE_ID,
+                )
             )
         assert task is not None
-        assert task.status == "coverage_empty"
+        assert task.status == "coverage_empty", task.params
         assert paths == []
         await client.aclose()
 
@@ -1325,10 +1328,13 @@ async def test_coverage_false_and_empty_are_terminal() -> None:
         await ingest.refresh_pending()
         async with factory() as session:
             task = await session.scalar(
-                select(EtlTask).where(EtlTask.endpoint == "/standings")
+                select(EtlTask).where(
+                    EtlTask.endpoint == "/standings",
+                    EtlTask.params["league"].as_integer() == LEAGUE_ID,
+                )
             )
         assert task is not None
-        assert task.status == "coverage_empty"
+        assert task.status == "coverage_empty", task.params
         assert any(p.startswith("/standings") for p in paths)
         await client.aclose()
 
@@ -1358,10 +1364,13 @@ async def test_coverage_false_and_empty_are_terminal() -> None:
         await ingest.refresh_pending()
         async with factory() as session:
             task = await session.scalar(
-                select(EtlTask).where(EtlTask.endpoint == "/standings")
+                select(EtlTask).where(
+                    EtlTask.endpoint == "/standings",
+                    EtlTask.params["league"].as_integer() == LEAGUE_ID,
+                )
             )
         assert task is not None
-        assert task.status == "coverage_empty"
+        assert task.status == "coverage_empty", task.params
         assert task.params.get("reason") == "empty_standings"
     finally:
         if client is not None:
@@ -1432,10 +1441,13 @@ async def test_standings_reopen_only_for_a_league_playing_today() -> None:
     factory = make_session_factory(engine)
     playing = 900039
     quiet = 900040
+    fresh = 900041
+    leagues = (str(playing), str(quiet), str(fresh))
     try:
         async with factory() as session, session.begin():
             session.add(League(id=playing, name="Playing"))
             session.add(League(id=quiet, name="Quiet"))
+            session.add(League(id=fresh, name="Fresh"))
             session.add(Team(id=900033, name="Home"))
             session.add(Team(id=900034, name="Away"))
             await session.flush()
@@ -1451,6 +1463,17 @@ async def test_standings_reopen_only_for_a_league_playing_today() -> None:
                 )
             )
             session.add(
+                Fixture(
+                    id=9009302,
+                    league_id=fresh,
+                    season=SEASON,
+                    home_team_id=900033,
+                    away_team_id=900034,
+                    date=NOW,
+                    status_short="NS",
+                )
+            )
+            session.add(
                 Standing(
                     league_id=playing,
                     season=SEASON,
@@ -1461,30 +1484,35 @@ async def test_standings_reopen_only_for_a_league_playing_today() -> None:
                 )
             )
             session.add(
-                EtlTask(
-                    endpoint="/standings",
-                    params={"league": playing, "season": SEASON},
-                    status="complete",
-                    completed_at=NOW - timedelta(days=1),
+                Standing(
+                    league_id=fresh,
+                    season=SEASON,
+                    group_name="",
+                    rank=1,
+                    team_id=900033,
+                    api_update=NOW,
                 )
             )
-            session.add(
-                EtlTask(
-                    endpoint="/standings",
-                    params={"league": quiet, "season": SEASON},
-                    status="complete",
-                    completed_at=NOW - timedelta(days=1),
+            for league_id, completed_at in (
+                (playing, NOW - timedelta(days=1)),
+                (quiet, NOW - timedelta(days=1)),
+                (fresh, NOW - timedelta(days=1)),
+            ):
+                session.add(
+                    EtlTask(
+                        endpoint="/standings",
+                        params={"league": league_id, "season": SEASON},
+                        status="complete",
+                        completed_at=completed_at,
+                    )
                 )
-            )
         async with factory() as session, session.begin():
             count = await requeue_standings_playing_today(session, NOW)
             rows = list(
                 await session.scalars(
                     select(EtlTask).where(
                         EtlTask.endpoint == "/standings",
-                        EtlTask.params["league"].astext.in_(
-                            (str(playing), str(quiet))
-                        ),
+                        EtlTask.params["league"].astext.in_(leagues),
                     )
                 )
             )
@@ -1492,20 +1520,27 @@ async def test_standings_reopen_only_for_a_league_playing_today() -> None:
         assert count == 1
         assert by_league[playing] == "pending"
         assert by_league[quiet] == "complete"
+        assert by_league[fresh] == "complete"
     finally:
         async with factory() as session, session.begin():
             await session.execute(
                 delete(EtlTask).where(
                     EtlTask.endpoint == "/standings",
-                    EtlTask.params["league"].astext.in_((str(playing), str(quiet))),
+                    EtlTask.params["league"].astext.in_(leagues),
                 )
             )
             await session.execute(
-                delete(Standing).where(Standing.league_id.in_((playing, quiet)))
+                delete(Standing).where(
+                    Standing.league_id.in_((playing, quiet, fresh))
+                )
             )
-            await session.execute(delete(Fixture).where(Fixture.id == 9009301))
+            await session.execute(
+                delete(Fixture).where(Fixture.id.in_((9009301, 9009302)))
+            )
             await session.execute(
                 delete(Team).where(Team.id.in_((900033, 900034)))
             )
-            await session.execute(delete(League).where(League.id.in_((playing, quiet))))
+            await session.execute(
+                delete(League).where(League.id.in_((playing, quiet, fresh)))
+            )
         await engine.dispose()
