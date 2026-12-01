@@ -369,12 +369,88 @@ async def load_first_legs(
     return result
 
 
+async def load_opening_leg_ids(
+    engine: AsyncEngine, matches: Sequence[LiveMatch]
+) -> set[int]:
+    """Live fixtures that still have a later tie in the same round.
+
+    The later match may be unplayed. A final is never an opening. The later
+    match itself is not returned.
+    """
+    candidates = [
+        match
+        for match in matches
+        if match.home_team_id
+        and match.away_team_id
+        and match.league_id
+        and match.season
+        and match.round
+        and match.kickoff is not None
+        and not is_final_round(match.round)
+    ]
+    if not candidates:
+        return set()
+    live_ids = [match.fixture_id for match in candidates]
+    team_pairs = {
+        (min(m.home_team_id, m.away_team_id), max(m.home_team_id, m.away_team_id))
+        for m in candidates
+    }
+    league_ids = sorted({m.league_id for m in candidates})
+    seasons = sorted({m.season for m in candidates})
+    pair_filter = tuple_(
+        func.least(Fixture.home_team_id, Fixture.away_team_id),
+        func.greatest(Fixture.home_team_id, Fixture.away_team_id),
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        rows = (
+            await session.execute(
+                select(
+                    Fixture.id,
+                    Fixture.league_id,
+                    Fixture.home_team_id,
+                    Fixture.away_team_id,
+                    Fixture.date,
+                    Fixture.season,
+                    Fixture.round,
+                )
+                .where(Fixture.league_id.in_(league_ids))
+                .where(Fixture.season.in_(seasons))
+                .where(Fixture.id.not_in(live_ids))
+                .where(pair_filter.in_(list(team_pairs)))
+            )
+        ).all()
+    opening: set[int] = set()
+    for match in candidates:
+        kickoff = match.kickoff
+        assert kickoff is not None
+        for row in rows:
+            if int(row[1]) != match.league_id or int(row[5]) != match.season:
+                continue
+            if row[6] != match.round:
+                continue
+            if {int(row[2]), int(row[3])} != {match.home_team_id, match.away_team_id}:
+                continue
+            later = row[4]
+            if later is None:
+                continue
+            if later.tzinfo is None:
+                later = later.replace(tzinfo=UTC)
+            earlier = (
+                kickoff if kickoff.tzinfo is not None else kickoff.replace(tzinfo=UTC)
+            )
+            if later > earlier:
+                opening.add(match.fixture_id)
+                break
+    return opening
+
+
 async def list_next_goal_matches(
     engine: AsyncEngine,
 ) -> list[tuple[LiveMatch, tuple[str, ...]]]:
     matches = await list_live_matches(engine)
     first_legs = await load_first_legs(engine, matches)
-    return select_next_goal_matches(matches, first_legs)
+    openings = await load_opening_leg_ids(engine, matches)
+    return select_next_goal_matches(matches, first_legs, openings)
 
 
 def _empty_extras() -> dict[str, Any]:

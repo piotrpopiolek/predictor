@@ -29,6 +29,7 @@ from predictor.services.live_board import (
     is_final_round,
     is_fulltime_1x2_market,
     is_match_winner_market,
+    is_opening_leg,
     is_second_leg,
     is_tie_deficit,
     market_is_next_goal,
@@ -674,6 +675,26 @@ def test_marked_second_leg_without_first_leg_is_not_candidate() -> None:
     assert is_favorite_losing(live) is True
     assert next_goal_reasons(live) == ()
     assert next_goal_reasons(live, None) == ()
+
+
+def test_opening_leg_name_drops_favorite_losing() -> None:
+    live = _fav_home(round="1st Leg", goals_home=0, goals_away=1)
+    assert is_opening_leg("1st Leg") is True
+    assert is_opening_leg("Quarter-finals", leg=1) is True
+    assert is_opening_leg("2nd Leg") is False
+    assert is_favorite_losing(live) is True
+    assert next_goal_reasons(live) == ()
+
+
+def test_select_skips_opening_leg_ids_and_keeps_other_matches() -> None:
+    opening = _fav_home(fixture_id=1, round="Play-offs")
+    other = _fav_home(fixture_id=2, round="Regular Season - 4")
+    selected = select_next_goal_matches(
+        [opening, other], opening_leg_ids={opening.fixture_id}
+    )
+    by_id = {match.fixture_id: reasons for match, reasons in selected}
+    assert opening.fixture_id not in by_id
+    assert by_id[other.fixture_id] == ("favorite_losing",)
 
 
 def test_final_round_keeps_favorite_losing_without_pair() -> None:

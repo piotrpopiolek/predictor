@@ -26,6 +26,7 @@ from predictor.services.live_board.domain import (
     is_fulltime_1x2_market,
     is_home_away_market,
     is_match_winner_market,
+    is_opening_leg,
     is_second_leg,
     is_tie_deficit,
     market_is_next_goal,
@@ -58,6 +59,7 @@ from predictor.services.live_board.sql import (
     load_first_legs,
     load_fixture_match,
     load_live_all_fixture_ids,
+    load_opening_leg_ids,
 )
 
 __all__ = [
@@ -100,6 +102,7 @@ __all__ = [
     "match_minute",
     "is_favorite_losing",
     "is_final_round",
+    "is_opening_leg",
     "is_second_leg",
     "is_tie_deficit",
     "next_goal_reasons",
@@ -113,5 +116,6 @@ __all__ = [
     "list_live_matches",
     "load_fixture_match",
     "load_first_legs",
+    "load_opening_leg_ids",
     "list_next_goal_matches",
 ]

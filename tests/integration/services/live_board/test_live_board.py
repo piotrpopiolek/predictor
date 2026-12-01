@@ -18,6 +18,7 @@ from predictor.services.live_board import (
     PrematchOdds,
     is_favorite_losing,
     load_first_legs,
+    load_opening_leg_ids,
     next_goal_reasons,
 )
 
@@ -262,4 +263,136 @@ async def test_load_first_legs_filters_season_round_league_and_final() -> None:
     finally:
         async with factory() as session, session.begin():
             await _drop_pair_fixtures(session)
+        await engine.dispose()
+
+
+_OPEN_LEAGUE = 9_730_001
+_OPEN_OTHER_LEAGUE = 9_730_002
+_OPEN_HOME = 9_730_011
+_OPEN_AWAY = 9_730_012
+_OPEN_HOME_2 = 9_730_013
+_OPEN_AWAY_2 = 9_730_014
+_LATER_SAME = 9_730_101
+_LATER_OTHER_LEAGUE = 9_730_102
+_LATER_FINAL = 9_730_103
+_LIVE_PLAYOFF = 9_730_201
+_LIVE_OTHER_ROUND = 9_730_202
+_LIVE_OTHER_LEAGUE = 9_730_203
+_LIVE_FINAL = 9_730_204
+_OPEN_FIXTURE_IDS = (_LATER_SAME, _LATER_OTHER_LEAGUE, _LATER_FINAL)
+_OPEN_TEAM_IDS = (_OPEN_HOME, _OPEN_AWAY, _OPEN_HOME_2, _OPEN_AWAY_2)
+
+
+async def _drop_opening_fixtures(session) -> None:
+    await session.execute(delete(Fixture).where(Fixture.id.in_(_OPEN_FIXTURE_IDS)))
+    await session.execute(delete(Team).where(Team.id.in_(_OPEN_TEAM_IDS)))
+    await session.execute(
+        delete(League).where(League.id.in_((_OPEN_LEAGUE, _OPEN_OTHER_LEAGUE)))
+    )
+
+
+@pytest.mark.asyncio
+async def test_load_opening_leg_ids_uses_a_later_same_round_tie() -> None:
+    """A future return in the same round marks the live match. Nothing else does."""
+    engine = make_async_engine(Settings())
+    factory = make_session_factory(engine)
+    kickoff = datetime(2026, 11, 29, 16, 0, tzinfo=UTC)
+    later = kickoff + timedelta(days=6)
+    try:
+        async with factory() as session, session.begin():
+            await _drop_opening_fixtures(session)
+            session.add(League(id=_OPEN_LEAGUE, name="opening-league"))
+            session.add(League(id=_OPEN_OTHER_LEAGUE, name="opening-other"))
+            session.add(Team(id=_OPEN_HOME, name="Open Home"))
+            session.add(Team(id=_OPEN_AWAY, name="Open Away"))
+            session.add(Team(id=_OPEN_HOME_2, name="Open Home 2"))
+            session.add(Team(id=_OPEN_AWAY_2, name="Open Away 2"))
+            await session.flush()
+            session.add_all(
+                [
+                    Fixture(
+                        id=_LATER_SAME,
+                        league_id=_OPEN_LEAGUE,
+                        season=2026,
+                        round="Play-offs",
+                        home_team_id=_OPEN_AWAY,
+                        away_team_id=_OPEN_HOME,
+                        status_short="NS",
+                        date=later,
+                    ),
+                    Fixture(
+                        id=_LATER_OTHER_LEAGUE,
+                        league_id=_OPEN_OTHER_LEAGUE,
+                        season=2026,
+                        round="Play-offs",
+                        home_team_id=_OPEN_HOME_2,
+                        away_team_id=_OPEN_AWAY_2,
+                        status_short="NS",
+                        date=later,
+                    ),
+                    Fixture(
+                        id=_LATER_FINAL,
+                        league_id=_OPEN_LEAGUE,
+                        season=2026,
+                        round="Final",
+                        home_team_id=_OPEN_HOME,
+                        away_team_id=_OPEN_AWAY,
+                        status_short="NS",
+                        date=later,
+                    ),
+                ]
+            )
+        playoff = _fav_home(
+            fixture_id=_LIVE_PLAYOFF,
+            round="Play-offs",
+            season=2026,
+            league_id=_OPEN_LEAGUE,
+            home_team_id=_OPEN_HOME,
+            away_team_id=_OPEN_AWAY,
+            kickoff=kickoff,
+        )
+        other_round = _fav_home(
+            fixture_id=_LIVE_OTHER_ROUND,
+            round="Regular Season - 1",
+            season=2026,
+            league_id=_OPEN_LEAGUE,
+            home_team_id=_OPEN_HOME,
+            away_team_id=_OPEN_AWAY,
+            kickoff=kickoff,
+        )
+        other_league = _fav_home(
+            fixture_id=_LIVE_OTHER_LEAGUE,
+            round="Play-offs",
+            season=2026,
+            league_id=_OPEN_LEAGUE,
+            home_team_id=_OPEN_HOME_2,
+            away_team_id=_OPEN_AWAY_2,
+            kickoff=kickoff,
+        )
+        final = _fav_home(
+            fixture_id=_LIVE_FINAL,
+            round="Final",
+            season=2026,
+            league_id=_OPEN_LEAGUE,
+            home_team_id=_OPEN_HOME,
+            away_team_id=_OPEN_AWAY,
+            kickoff=kickoff,
+        )
+        return_match = _fav_home(
+            fixture_id=_LATER_SAME,
+            round="Play-offs",
+            season=2026,
+            league_id=_OPEN_LEAGUE,
+            home_team_id=_OPEN_AWAY,
+            away_team_id=_OPEN_HOME,
+            kickoff=later,
+        )
+        found = await load_opening_leg_ids(
+            engine, [playoff, other_round, other_league, final]
+        )
+        assert found == {_LIVE_PLAYOFF}
+        assert await load_opening_leg_ids(engine, [return_match]) == set()
+    finally:
+        async with factory() as session, session.begin():
+            await _drop_opening_fixtures(session)
         await engine.dispose()

@@ -46,7 +46,11 @@ from predictor.services.live_board.domain import (
     favorite_prematch_odd,
     next_goal_reasons,
 )
-from predictor.services.live_board.sql import list_next_goal_matches, load_first_legs
+from predictor.services.live_board.sql import (
+    list_next_goal_matches,
+    load_first_legs,
+    load_opening_leg_ids,
+)
 from predictor.services.next_goal_rules import match_minute
 
 _ACTIVE = frozenset({"sandbox", "promoted"})
@@ -263,10 +267,15 @@ async def load_llm_notes(
     async with factory() as session:
         if candidate_ids is None:
             legs = await load_first_legs(engine, scope)
+            openings = await load_opening_leg_ids(engine, scope)
             candidate_ids = {
                 match.fixture_id
                 for match in scope
-                if next_goal_reasons(match, legs.get(match.fixture_id))
+                if next_goal_reasons(
+                    match,
+                    legs.get(match.fixture_id),
+                    opening_leg=match.fixture_id in openings,
+                )
             }
         notes = await _notes(session, scope, candidate_ids=candidate_ids, now=clock)
     wanted = {match.fixture_id for match in matches}

@@ -67,7 +67,11 @@ from predictor.services.live_board.domain import (
     favorite_prematch_odd,
     select_next_goal_matches,
 )
-from predictor.services.live_board.sql import list_live_matches, load_first_legs
+from predictor.services.live_board.sql import (
+    list_live_matches,
+    load_first_legs,
+    load_opening_leg_ids,
+)
 from predictor.services.match_detail import load_match_detail
 from predictor.services.queue import untracked_league_ids
 
@@ -81,6 +85,7 @@ _ACTIVE = frozenset({"sandbox", "promoted"})
 def board_snapshots(
     matches: Sequence[LiveMatch],
     first_legs: dict[int, FirstLegScore] | None = None,
+    opening_leg_ids: set[int] | None = None,
 ) -> tuple[MatchSnapshot, ...]:
     """The one candidate list. Baseline and every LLM strategy share it."""
     return tuple(
@@ -97,7 +102,9 @@ def board_snapshots(
             league_id=match.league_id,
             favorite_odd=favorite_prematch_odd(match),
         )
-        for match, rules in select_next_goal_matches(matches, first_legs)
+        for match, rules in select_next_goal_matches(
+            matches, first_legs, opening_leg_ids
+        )
         if rules
     )
 
@@ -182,7 +189,8 @@ async def run_tick(
     """
     matches = await list_live_matches(engine)
     legs = await load_first_legs(engine, matches)
-    selected = board_snapshots(matches, legs)
+    openings = await load_opening_leg_ids(engine, matches)
+    selected = board_snapshots(matches, legs, openings)
     async with factory() as session:
         async with session.begin():
             await release_funded_strategies(session)
@@ -390,7 +398,8 @@ async def _wait_for_matching_quotes(
     while True:
         matches = await list_live_matches(engine)
         legs = await load_first_legs(engine, matches)
-        board = board_snapshots(matches, legs)
+        openings = await load_opening_leg_ids(engine, matches)
+        board = board_snapshots(matches, legs, openings)
         by_id = {item.fixture_id: item for item in board}
         tracked = tuple(
             by_id.get(fixture_id, originals[fixture_id])

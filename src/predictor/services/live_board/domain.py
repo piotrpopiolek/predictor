@@ -63,6 +63,13 @@ _SECOND_LEG_MARKERS = (
     "leg2",
 )
 
+_OPENING_LEG_MARKERS = (
+    "1st leg",
+    "first leg",
+    "leg 1",
+    "leg1",
+)
+
 _STAT_POSSESSION = "Ball Possession"
 
 _STAT_SHOTS_ON = "Shots on Goal"
@@ -800,6 +807,14 @@ def is_second_leg(round_name: str | None, leg: int | None = None) -> bool:
     return any(marker in folded for marker in _SECOND_LEG_MARKERS)
 
 
+def is_opening_leg(round_name: str | None, leg: int | None = None) -> bool:
+    """First half of a two-legged tie, by the round name or ``fixtures.leg``."""
+    if leg == 1:
+        return True
+    folded = (round_name or "").casefold()
+    return any(marker in folded for marker in _OPENING_LEG_MARKERS)
+
+
 def is_final_round(round_name: str | None) -> bool:
     """Cup final by exact ``final`` or suffix `` final``.
 
@@ -877,8 +892,13 @@ def passes_next_goal_score_gates(match: LiveMatch) -> bool:
 
 
 def next_goal_reasons(
-    match: LiveMatch, first_leg: FirstLegScore | None = None
+    match: LiveMatch,
+    first_leg: FirstLegScore | None = None,
+    *,
+    opening_leg: bool = False,
 ) -> tuple[str, ...]:
+    if opening_leg or is_opening_leg(match.round, match.leg):
+        return ()
     if favorite_outnumbered_after_red(match):
         return ()
     if not passes_next_goal_score_gates(match):
@@ -895,11 +915,17 @@ def next_goal_reasons(
 def select_next_goal_matches(
     matches: Sequence[LiveMatch],
     first_legs: dict[int, FirstLegScore] | None = None,
+    opening_leg_ids: set[int] | None = None,
 ) -> list[tuple[LiveMatch, tuple[str, ...]]]:
     legs = first_legs or {}
+    openings = opening_leg_ids or set()
     selected: list[tuple[LiveMatch, tuple[str, ...]]] = []
     for match in matches:
-        reasons = next_goal_reasons(match, legs.get(match.fixture_id))
+        reasons = next_goal_reasons(
+            match,
+            legs.get(match.fixture_id),
+            opening_leg=match.fixture_id in openings,
+        )
         if reasons:
             selected.append((match, reasons))
     selected.sort(key=lambda item: clock_sort_key(item[0]), reverse=True)
