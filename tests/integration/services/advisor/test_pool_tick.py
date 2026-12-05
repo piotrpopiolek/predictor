@@ -354,7 +354,7 @@ async def _seed(session) -> None:
     coupon = AdvisorCoupon(
         mode="sandbox",
         strategy_version_id=taxed.id,
-        status="lost",
+        status="void",
         stake=Decimal("1001.00"),
         payout_keep=Decimal("0.880"),
         placed_at=_NOW - timedelta(days=1),
@@ -373,7 +373,7 @@ async def _seed(session) -> None:
             odd=Decimal("1.500"),
             goals_home=1,
             goals_away=0,
-            status="lost",
+            status="void",
         )
     )
 
