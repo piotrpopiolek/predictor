@@ -28,7 +28,6 @@ from predictor.services.advisor.candidates import (
     MatchSnapshot,
     candidate_signature,
     fixtures_needing_odds_refresh,
-    lone_candidate_allowed,
     playable_candidate,
 )
 from predictor.services.advisor.cycle import CycleCandidate, CycleRequest, run_cycle
@@ -37,6 +36,9 @@ from predictor.services.advisor.domain import (
     MIN_ANALYSIS_ODD,
     QUOTE_MAX_AGE,
     PlayLimits,
+    WaitMark,
+    attack_sub_key,
+    wait_reopen,
 )
 from predictor.services.advisor.langfuse import TraceSink
 from predictor.services.advisor.llm.protocol import LlmProvider
@@ -57,6 +59,7 @@ from predictor.services.advisor.sql import (
     OverUnderRow,
     first_period_over,
     last_signature,
+    last_wait_evals,
     latest_over_under,
     open_fixture_ids,
     rejected_states,
@@ -73,6 +76,7 @@ from predictor.services.live_board.sql import (
     load_opening_leg_ids,
 )
 from predictor.services.match_detail import load_match_detail
+from predictor.services.match_detail.sql import load_attack_changes
 from predictor.services.queue import untracked_league_ids
 
 POLL_SECONDS = 15
@@ -101,6 +105,8 @@ def board_snapshots(
             rule=rules[0],
             league_id=match.league_id,
             favorite_odd=favorite_prematch_odd(match),
+            home_reds=match.home_reds,
+            away_reds=match.away_reds,
         )
         for match, rules in select_next_goal_matches(
             matches, first_legs, opening_leg_ids
@@ -119,6 +125,7 @@ class StrategyBook:
     max_legs: int
     max_minute_regulation: int
     max_minute_extra: int
+    wait_minutes: int
 
 
 @dataclass
@@ -134,17 +141,26 @@ class CandidateWindow:
         signature: tuple[tuple[int, str, int, int, int], ...],
         now: datetime,
         wait: timedelta,
+        *,
+        reopen: bool = False,
     ) -> bool:
         if signature != self.signature:
             self.signature = signature
             self.since = now
             self.fired = False
             return False
-        if not signature or self.fired:
+        if not signature:
+            return False
+        if self.fired and not reopen:
             return False
         if self.since is None:
             self.since = now
             return False
+        if self.fired and reopen:
+            if now - self.since < wait:
+                return False
+            self.since = now
+            return True
         return now - self.since >= wait
 
     def mark_fired(self) -> None:
@@ -204,16 +220,27 @@ async def run_tick(
                 session, baseline, selected, quotes, now, for_llm=False
             )
             prepared = []
+            live_by_id = {match.fixture_id: match for match in matches}
             for book in books:
                 candidates = await _playable(
                     session, book, selected, quotes, now, for_llm=True
                 )
-                if not lone_candidate_allowed(
-                    candidates, min_combined_odd=book.min_odd
-                ):
-                    candidates = ()
                 opened = await open_fixture_ids(session, book.strategy_id)
-                prepared.append((book, candidates, opened))
+                marks = await last_wait_evals(session, book.strategy_id)
+                watched = [
+                    live_by_id[item.fixture_id]
+                    for item in candidates
+                    if _candidate_state(item) in marks and item.fixture_id in live_by_id
+                ]
+                changes = await load_attack_changes(session, watched) if watched else {}
+                subs = {
+                    fixture_id: frozenset(
+                        attack_sub_key(item.clock, item.team, item.summary)
+                        for item in rows
+                    )
+                    for fixture_id, rows in changes.items()
+                }
+                prepared.append((book, candidates, opened, marks, subs))
             reco_open = await open_recommendation_fixtures(session)
             ignored = frozenset(await untracked_league_ids(session))
             coupons_today, loss_today = (0, Decimal("0"))
@@ -247,14 +274,23 @@ async def run_tick(
             and league_allowed(item.league_id, recommendation, untracked=ignored)
         )
         windows = extra_windows if extra_windows is not None else {}
-        for index, (book, candidates, opened) in enumerate(prepared):
-            own = (
-                window
-                if index == 0
-                else windows.setdefault(book.strategy_id, CandidateWindow())
-            )
+        for index, (book, candidates, opened, marks, subs) in enumerate(prepared):
+            if index == 0:
+                own = window
+            else:
+                found = windows.get(book.strategy_id)
+                if found is None:
+                    async with factory() as restore_session, restore_session.begin():
+                        found = await restore_window(restore_session, book.strategy_id)
+                    windows[book.strategy_id] = found
+                own = found
             signature = candidate_signature(candidates)
-            if book.status not in _ACTIVE or not own.ready(signature, now, wait):
+            reopen = _wait_reopen(
+                candidates, selected, marks, subs, now, book.wait_minutes
+            )
+            if book.status not in _ACTIVE or not own.ready(
+                signature, now, wait, reopen=reopen
+            ):
                 continue
             refreshed = await _refresh_before_llm(
                 engine,
@@ -373,8 +409,6 @@ async def _refresh_before_llm(
         if fixtures_needing_odds_refresh(selected, quotes, only=llm_ids):
             return None
         candidates = await _playable(session, book, selected, quotes, now, for_llm=True)
-        if not lone_candidate_allowed(candidates, min_combined_odd=book.min_odd):
-            candidates = ()
         opened = await open_fixture_ids(session, book.strategy_id)
     return selected, quotes, candidates, opened
 
@@ -424,6 +458,68 @@ async def restore_window(session: AsyncSession, strategy_id: int) -> CandidateWi
     signature = await last_signature(session, strategy_id)
     retry = await _below_threshold_open(session, strategy_id)
     return CandidateWindow(signature=signature, fired=not retry)
+
+
+async def restore_llm_windows(
+    session: AsyncSession,
+) -> tuple[CandidateWindow, dict[int, CandidateWindow]]:
+    """Restore one window per active LLM strategy, in tick order."""
+    books = await _active_llm(session)
+    if not books:
+        return CandidateWindow(), {}
+    primary = await restore_window(session, books[0].strategy_id)
+    extra = {
+        book.strategy_id: await restore_window(session, book.strategy_id)
+        for book in books[1:]
+    }
+    return primary, extra
+
+
+def next_poll(
+    windows: Sequence[CandidateWindow],
+    now: datetime,
+    wait: timedelta,
+    poll: float,
+) -> float:
+    """Sleep until the soonest strategy window is due, and never past the poll."""
+    if not windows:
+        return poll
+    return min(item.next_sleep(now, wait, poll) for item in windows)
+
+
+def _candidate_state(item: CycleCandidate) -> tuple[int, str, int, int, int]:
+    return (
+        item.fixture_id,
+        item.period,
+        item.goals_home,
+        item.goals_away,
+        item.ordinal,
+    )
+
+
+def _wait_reopen(
+    candidates: Sequence[CycleCandidate],
+    selected: Sequence[MatchSnapshot],
+    marks: dict[tuple[int, str, int, int, int], WaitMark],
+    subs: dict[int, frozenset[str]],
+    now: datetime,
+    wait_minutes: int,
+) -> bool:
+    reds = {item.fixture_id: item.home_reds + item.away_reds for item in selected}
+    for item in candidates:
+        mark = marks.get(_candidate_state(item))
+        if mark is None:
+            continue
+        if wait_reopen(
+            mark,
+            now=now,
+            wait_minutes=wait_minutes,
+            odd=item.odd,
+            reds=reds.get(item.fixture_id, 0),
+            attack_subs=subs.get(item.fixture_id, frozenset()),
+        ):
+            return True
+    return False
 
 
 def _candidate_body_odd(item: dict[str, Any]) -> Decimal:
@@ -514,6 +610,7 @@ async def _active_llm(session: AsyncSession) -> list[StrategyBook]:
                 max_legs=version.max_legs,
                 max_minute_regulation=version.max_minute_regulation,
                 max_minute_extra=version.max_minute_extra,
+                wait_minutes=version.wait_minutes,
             )
         )
     if books:
@@ -606,6 +703,7 @@ async def ensure_strategy(session: AsyncSession, name: str, kind: str) -> Strate
         max_legs=version.max_legs,
         max_minute_regulation=version.max_minute_regulation,
         max_minute_extra=version.max_minute_extra,
+        wait_minutes=version.wait_minutes,
     )
 
 

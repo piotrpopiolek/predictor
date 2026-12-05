@@ -61,6 +61,8 @@ POOL_MIN_MINUTE = 46
 POOL_DRAW_MIN_MINUTE = 56
 POOL_MAX_MINUTE = 75
 POOL_HIGH_SCORING_OVER25 = Decimal("1.550")
+# A waited state is priced again when the Over rises by at least this much.
+WAIT_ODD_JUMP = Decimal("0.150")
 RULE_DIFF2_LEAGUE = "diff2_league"
 RULE_HIGH_O25_DRAW = "high_o25_draw"
 RULE_FAVORITE_LOSING_V2 = "favorite_losing_v2"
@@ -422,6 +424,96 @@ def over_odd_change(
     if price is None:
         return None
     return (current_odd - price).quantize(_ODD_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+@dataclass(frozen=True, slots=True)
+class WaitMark:
+    """Last wait for one score state. Reds and subs are what the model saw."""
+
+    evaluated_at: datetime
+    odd: Decimal | None
+    reds: int
+    attack_subs: frozenset[str]
+
+
+def attack_sub_key(clock: object, team: object, summary: object) -> str:
+    return f"{clock}|{team}|{summary}"
+
+
+def wait_mark_from_detail(
+    *,
+    evaluated_at: datetime,
+    odd: Decimal | None,
+    detail: object,
+) -> WaitMark:
+    """Build a wait mark from the detail stored on that cycle."""
+    return WaitMark(
+        evaluated_at=evaluated_at,
+        odd=odd,
+        reds=_detail_reds(detail),
+        attack_subs=_detail_subs(detail),
+    )
+
+
+def wait_reopen(
+    mark: WaitMark,
+    *,
+    now: datetime,
+    wait_minutes: int,
+    odd: Decimal,
+    reds: int,
+    attack_subs: frozenset[str],
+) -> bool:
+    """Whether a waited state should enter another model call.
+
+    The same score stays waited until the wait timer elapses, the Over
+    price jumps, a new red card appears, or a new attacking substitute
+    shows up. A changed candidate set is handled by the window itself.
+    """
+    if (
+        mark.evaluated_at.tzinfo is not None
+        and now.tzinfo is not None
+        and now - mark.evaluated_at >= timedelta(minutes=wait_minutes)
+    ):
+        return True
+    if mark.odd is not None and odd - mark.odd >= WAIT_ODD_JUMP:
+        return True
+    if reds > mark.reds:
+        return True
+    return bool(attack_subs - mark.attack_subs)
+
+
+def _detail_reds(detail: object) -> int:
+    if not isinstance(detail, dict):
+        return 0
+    match = detail.get("match")
+    if not isinstance(match, dict):
+        return 0
+    return _nonneg(match.get("home_reds")) + _nonneg(match.get("away_reds"))
+
+
+def _detail_subs(detail: object) -> frozenset[str]:
+    if not isinstance(detail, dict):
+        return frozenset()
+    rows = detail.get("attack_subs")
+    if not isinstance(rows, list):
+        return frozenset()
+    keys: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        keys.add(
+            attack_sub_key(item.get("clock"), item.get("team"), item.get("summary"))
+        )
+    return frozenset(keys)
+
+
+def _nonneg(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    if value < 0:
+        return 0
+    return value
 
 
 def prompt_gate_misses(

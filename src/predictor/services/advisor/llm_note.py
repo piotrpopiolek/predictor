@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -18,10 +18,8 @@ from predictor.models.advisor import (
 )
 from predictor.services.advisor.candidates import (
     MatchSnapshot,
-    lone_candidate_allowed,
     quote_for_period,
 )
-from predictor.services.advisor.cycle import CycleCandidate
 from predictor.services.advisor.domain import (
     LLM_STATUSES,
     MAX_MINUTE_REGULATION,
@@ -238,6 +236,8 @@ def _snapshot(match: LiveMatch) -> MatchSnapshot:
         rule="",
         league_id=match.league_id,
         favorite_odd=favorite_prematch_odd(match),
+        home_reds=match.home_reds,
+        away_reds=match.away_reds,
     )
 
 
@@ -300,7 +300,7 @@ async def _notes(
     candidate_ids: set[int],
     now: datetime,
 ) -> dict[int, LlmNote]:
-    strategy_id, minute_limit, min_odd, paused = await _llm_strategy(session)
+    strategy_id, minute_limit, _min_odd, paused = await _llm_strategy(session)
     fixture_ids = [match.fixture_id for match in matches]
     quotes = await latest_over_under(session, fixture_ids)
     opened: frozenset[int] = frozenset()
@@ -316,10 +316,8 @@ async def _notes(
         max_quote_age=QUOTE_MAX_AGE,
     )
     notes: dict[int, LlmNote] = {}
-    snapshots: dict[int, MatchSnapshot] = {}
     for match in matches:
         snap = _snapshot(match)
-        snapshots[match.fixture_id] = snap
         rows = quotes.get(match.fixture_id, ())
         gaps = llm_prompt_gaps(
             snap,
@@ -341,53 +339,7 @@ async def _notes(
             decision=_decision_note(decisions.get(match.fixture_id), match),
             strategy_paused=paused,
         )
-    _apply_lone_weak(notes, snapshots, quotes, min_combined_odd=min_odd)
     return notes
-
-
-def _apply_lone_weak(
-    notes: dict[int, LlmNote],
-    snapshots: dict[int, MatchSnapshot],
-    quotes: dict[int, tuple[OverUnderRow, ...]],
-    *,
-    min_combined_odd: Decimal,
-) -> None:
-    """Mark the sole prompt-ready match when G4 blocks a model call."""
-    ready = [fid for fid, note in notes.items() if not note.gaps]
-    if len(ready) != 1:
-        return
-    fixture_id = ready[0]
-    snap = snapshots[fixture_id]
-    period = period_for(snap.status_short)
-    if period is None:
-        return
-    quote = quote_for_period(
-        quotes.get(fixture_id, ()),
-        period=period,
-        goals_home=snap.goals_home,
-        goals_away=snap.goals_away,
-        extratime_home=snap.extratime_home,
-        extratime_away=snap.extratime_away,
-    )
-    if quote is None or quote.odd is None:
-        return
-    n = _period_goals(snap, period)
-    if n is None:
-        return
-    candidate = CycleCandidate(
-        fixture_id=fixture_id,
-        period=period.value,
-        goals_home=snap.goals_home or 0,
-        goals_away=snap.goals_away or 0,
-        ordinal=n + 1,
-        candidate_rule="",
-        odd=quote.odd,
-        n=n,
-    )
-    if lone_candidate_allowed((candidate,), min_combined_odd=min_combined_odd):
-        return
-    note = notes[fixture_id]
-    notes[fixture_id] = replace(note, gaps=(*note.gaps, LlmGap.LONE_WEAK))
 
 
 async def _llm_strategy(

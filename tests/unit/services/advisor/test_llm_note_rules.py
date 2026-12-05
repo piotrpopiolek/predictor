@@ -11,7 +11,6 @@ from predictor.services.advisor.llm_note import (
     LlmDecisionNote,
     LlmGap,
     LlmNote,
-    _apply_lone_weak,
     llm_prompt_gaps,
 )
 from predictor.services.advisor.sql import OverUnderRow
@@ -230,43 +229,6 @@ def test_prompt_gate_gaps_mirror_domain() -> None:
     assert LlmGap.FAVORITE_ODD in _gaps(_match(favorite_odd=Decimal("2.00")), (_row(),))
     assert LlmGap.SHORT_LATE in _gaps(_match(elapsed=61), (_row(odd="1.190"),))
     assert LlmGap.SHORT_LATE not in _gaps(_match(elapsed=60), (_row(odd="1.400"),))
-
-
-def test_apply_lone_weak_marks_only_a_sole_weak_ready_match() -> None:
-    floor = Decimal("1.600")
-    weak = _match(fixture_id=1)
-    partner = _match(fixture_id=2)
-    weak_row = _row(odd="1.700")
-    strong_row = _row(odd="1.850")
-    notes = {
-        1: LlmNote(gaps=(), minute_limit=80, line="1.5", decision=None),
-    }
-    _apply_lone_weak(notes, {1: weak}, {1: (weak_row,)}, min_combined_odd=floor)
-    assert notes[1].gaps == (LlmGap.LONE_WEAK,)
-
-    pair = {
-        1: LlmNote(gaps=(), minute_limit=80, line="1.5", decision=None),
-        2: LlmNote(gaps=(), minute_limit=80, line="1.5", decision=None),
-    }
-    _apply_lone_weak(
-        pair,
-        {1: weak, 2: partner},
-        {1: (weak_row,), 2: (strong_row,)},
-        min_combined_odd=floor,
-    )
-    assert pair[1].gaps == ()
-    assert pair[2].gaps == ()
-
-    strong_only = {
-        1: LlmNote(gaps=(), minute_limit=80, line="1.5", decision=None),
-    }
-    _apply_lone_weak(
-        strong_only,
-        {1: _match(fixture_id=1)},
-        {1: (strong_row,)},
-        min_combined_odd=floor,
-    )
-    assert strong_only[1].gaps == ()
 
 
 def test_remaining_prompt_gates() -> None:

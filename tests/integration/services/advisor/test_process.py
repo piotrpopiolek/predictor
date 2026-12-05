@@ -706,7 +706,7 @@ async def test_empty_board_does_not_call_the_model() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lone_weak_candidate_does_not_call_the_model() -> None:
+async def test_lone_candidate_calls_the_model() -> None:
     engine = make_async_engine(Settings())
     factory = make_session_factory(engine)
     provider = _Provider(
@@ -719,16 +719,8 @@ async def test_lone_weak_candidate_does_not_call_the_model() -> None:
                         "estimated_probability": "0.60",
                         "confidence": "0.40",
                         "reasons": ["favorite_pressure"],
-                        "rationale": "waiting for a second leg",
-                    },
-                    {
-                        "fixture_id": 880_784,
-                        "decision": "wait",
-                        "estimated_probability": "0.60",
-                        "confidence": "0.40",
-                        "reasons": ["favorite_pressure"],
-                        "rationale": "waiting for a second leg",
-                    },
+                        "rationale": "a single leg can still be judged",
+                    }
                 ],
                 "coupons": [],
             }
@@ -741,45 +733,18 @@ async def test_lone_weak_candidate_does_not_call_the_model() -> None:
         assert (
             await run_tick(engine, factory, provider, _settings(), window, NOW) is False
         )
-        assert (
-            await run_tick(
-                engine,
-                factory,
-                provider,
-                _settings(),
-                window,
-                NOW + timedelta(seconds=20),
-            )
-            is False
-        )
-        assert provider.calls == 0
-        # Partner uses 880_781 — keep clear of 880_761 refresh tests.
-        async with factory() as session, session.begin():
-            await _seed_live(session, 880_781, odd="1.850")
-        assert (
-            await run_tick(
-                engine,
-                factory,
-                provider,
-                _settings(),
-                window,
-                NOW + timedelta(seconds=40),
-            )
-            is False
-        )
         called = await run_tick(
             engine,
             factory,
             provider,
             _settings(),
             window,
-            NOW + timedelta(seconds=60),
+            NOW + timedelta(seconds=20),
         )
         assert called is True
         assert provider.calls == 1
     finally:
         async with factory() as session, session.begin():
-            await _drop_live(session, 880_781)
             await _drop_live(session, 880_751)
         await engine.dispose()
 

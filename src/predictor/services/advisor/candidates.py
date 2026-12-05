@@ -64,6 +64,8 @@ class MatchSnapshot:
     league_type: str = ""
     prematch_over25: Decimal | None = None
     stats_available: bool = False
+    home_reds: int = 0
+    away_reds: int = 0
 
 
 def candidate_signature(
@@ -328,6 +330,8 @@ def _snapshot(match: LiveMatch, rule: str, facts: PoolFacts) -> MatchSnapshot:
         league_type=facts.league_type,
         prematch_over25=facts.prematch_over25,
         stats_available=facts.stats_available,
+        home_reds=match.home_reds,
+        away_reds=match.away_reds,
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -369,6 +370,16 @@ async def _attack_subs(session: AsyncSession, match: LiveMatch) -> list[AttackCh
             extra=match.extra,
         )
     )
+
+
+async def load_attack_changes(
+    session: AsyncSession, matches: Sequence[LiveMatch]
+) -> dict[int, tuple[AttackChange, ...]]:
+    """Attacking substitutes currently inside the 15-minute window."""
+    found: dict[int, tuple[AttackChange, ...]] = {}
+    for match in matches:
+        found[match.fixture_id] = tuple(await _attack_subs(session, match))
+    return found
 
 
 _OVER25_MARKET = "goals over/under"

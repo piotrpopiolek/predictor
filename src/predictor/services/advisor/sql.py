@@ -28,9 +28,11 @@ from predictor.services.advisor.domain import (
     REGULATION_OVER_UNDER,
     Period,
     PoolFacts,
+    WaitMark,
     over_line_matches,
     over_odd_change,
     over_under_market,
+    wait_mark_from_detail,
 )
 
 _OVER25_MARKET = "goals over/under"
@@ -417,6 +419,80 @@ async def last_signature(
         except KeyError, TypeError, ValueError:
             continue
     return tuple(sorted(keys))
+
+
+def _detail_for_fixture(raw: object, fixture_id: int) -> object:
+    if not isinstance(raw, dict):
+        return None
+    rows = raw.get("candidates")
+    if not isinstance(rows, list):
+        return None
+    for item in rows:
+        if isinstance(item, dict) and item.get("fixture_id") == fixture_id:
+            return item.get("detail")
+    return None
+
+
+async def last_wait_evals(
+    session: AsyncSession, strategy_id: int
+) -> dict[tuple[int, str, int, int, int], WaitMark]:
+    """Latest wait for each score state, ignoring a state decided later."""
+    latest = (
+        select(
+            AdvisorDecision.id.label("decision_id"),
+            AdvisorDecision.fixture_id,
+            AdvisorDecision.period,
+            AdvisorDecision.goals_home,
+            AdvisorDecision.goals_away,
+            AdvisorDecision.ordinal,
+            AdvisorDecision.decision,
+            AdvisorDecision.odd_at_eval,
+            AdvisorDecision.created_at,
+            AdvisorDecision.cycle_id,
+        )
+        .where(AdvisorDecision.strategy_id == strategy_id)
+        .distinct(
+            AdvisorDecision.fixture_id,
+            AdvisorDecision.period,
+            AdvisorDecision.goals_home,
+            AdvisorDecision.goals_away,
+            AdvisorDecision.ordinal,
+        )
+        .order_by(
+            AdvisorDecision.fixture_id,
+            AdvisorDecision.period,
+            AdvisorDecision.goals_home,
+            AdvisorDecision.goals_away,
+            AdvisorDecision.ordinal,
+            AdvisorDecision.id.desc(),
+        )
+        .subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                latest.c.fixture_id,
+                latest.c.period,
+                latest.c.goals_home,
+                latest.c.goals_away,
+                latest.c.ordinal,
+                latest.c.odd_at_eval,
+                latest.c.created_at,
+                AdvisorCycle.input_json,
+            )
+            .outerjoin(AdvisorCycle, AdvisorCycle.id == latest.c.cycle_id)
+            .where(latest.c.decision == "wait")
+        )
+    ).all()
+    marks: dict[tuple[int, str, int, int, int], WaitMark] = {}
+    for fixture_id, period, goals_home, goals_away, ordinal, odd, at, raw in rows:
+        key = (int(fixture_id), str(period), goals_home, goals_away, ordinal)
+        marks[key] = wait_mark_from_detail(
+            evaluated_at=at,
+            odd=None if odd is None else Decimal(str(odd)),
+            detail=_detail_for_fixture(raw, int(fixture_id)),
+        )
+    return marks
 
 
 async def load_pool_facts(

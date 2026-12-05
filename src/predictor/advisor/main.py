@@ -44,9 +44,9 @@ from predictor.services.advisor.telegram import (
 from predictor.services.advisor.tick import (
     LLM_NAME,
     POLL_SECONDS,
-    CandidateWindow,
     ensure_strategy,
-    restore_window,
+    next_poll,
+    restore_llm_windows,
     run_tick,
 )
 from predictor.services.lock import LockBusyError, WriterLock, lock_busy_message
@@ -120,9 +120,9 @@ async def run_advisor(stop: asyncio.Event) -> None:
     )
     try:
         async with factory() as session, session.begin():
-            book = await ensure_strategy(session, LLM_NAME, "llm")
-            window = await restore_window(session, book.strategy_id)
-        windows: dict[int, CandidateWindow] = {}
+            await ensure_strategy(session, LLM_NAME, "llm")
+            window, extra = await restore_llm_windows(session)
+        windows = extra
         while not stop.is_set():
             now = datetime.now(UTC)
             async with factory() as session, session.begin():
@@ -167,7 +167,8 @@ async def run_advisor(stop: asyncio.Event) -> None:
                 token,
                 advisor_settings.telegram_chat_id,
             )
-            delay = window.next_sleep(
+            delay = next_poll(
+                (window, *windows.values()),
                 datetime.now(UTC),
                 timedelta(seconds=advisor_settings.advisor_debounce_seconds),
                 POLL_SECONDS,
