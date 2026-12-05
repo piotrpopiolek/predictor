@@ -31,6 +31,7 @@ _ADVISOR_ENV: dict[str, str] = {
     "llm_price_output_pln_per_mtok": "LLM_PRICE_OUTPUT_PLN_PER_MTOK",
     "advisor_daily_budget_pln": "ADVISOR_DAILY_BUDGET_PLN",
     "advisor_debounce_seconds": "ADVISOR_DEBOUNCE_SECONDS",
+    "advisor_tax_mode": "ADVISOR_TAX_MODE",
     "recommendation_stake": "ADVISOR_RECOMMENDATION_STAKE",
     "recommendation_loss_limit": "ADVISOR_RECOMMENDATION_LOSS_LIMIT",
     "operator_hours": "ADVISOR_OPERATOR_HOURS",
@@ -126,13 +127,14 @@ class AdvisorSettings(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore", frozen=True, env_file=None)
 
     llm_provider: str = "google"
-    llm_model: str = "gemini-3.5-flash-lite"
+    llm_model: str = "gemini-4-hydrogen"
     llm_api_key: SecretStr
     llm_timeout_seconds: float = 20
     llm_price_input_pln_per_mtok: Decimal
     llm_price_output_pln_per_mtok: Decimal
     advisor_daily_budget_pln: Decimal = Decimal("10")
     advisor_debounce_seconds: int = 20
+    advisor_tax_mode: str = "betclic_2_0"
     recommendation_stake: Decimal | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -203,6 +205,14 @@ class AdvisorSettings(BaseSettings):
         if not stripped:
             raise ValueError("must not be empty")
         return stripped
+
+    @field_validator("advisor_tax_mode")
+    @classmethod
+    def _tax_mode(cls, value: str) -> str:
+        folded = value.strip().casefold()
+        if folded not in {"betclic_2_0", "pl_12"}:
+            raise ValueError("must be betclic_2_0 or pl_12")
+        return folded
 
     @field_validator("llm_api_key")
     @classmethod

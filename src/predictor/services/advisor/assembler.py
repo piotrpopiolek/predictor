@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from predictor.constants import PAYOUT_KEEP
+
 MIN_LEG_EDGE = Decimal("0.04")
 MIN_SOLO_EDGE = Decimal("0.04")
 AKO_MIN_ODD = Decimal("1.200")
@@ -110,6 +112,7 @@ def assemble_coupons(
     *,
     now: datetime,
     staged: Sequence[StagedLeg] = (),
+    tax_mode: str = "betclic_2_0",
 ) -> Assembly:
     """Pair strong legs into AKO 2. A taxed single needs a much larger edge.
 
@@ -123,10 +126,11 @@ def assemble_coupons(
         leg for leg in pool if leg.odd >= AKO_MIN_ODD and leg.raw_edge() >= MIN_LEG_EDGE
     ]
     ready.sort(key=lambda leg: (-leg.raw_edge(), leg.fixture_id))
+    pair_keep = PAYOUT_KEEP if tax_mode == "pl_12" else KEEP_FULL
     slips: list[AssembledSlip] = []
     while len(ready) >= 2:
         first, second = ready[0], ready[1]
-        slips.append(AssembledSlip((first.fixture_id, second.fixture_id), KEEP_FULL))
+        slips.append(AssembledSlip((first.fixture_id, second.fixture_id), pair_keep))
         ready = ready[2:]
     used = {fixture_id for slip in slips for fixture_id in slip.fixture_ids}
     singles = [leg for leg in pool if leg.fixture_id not in used]
@@ -135,12 +139,12 @@ def assemble_coupons(
     for leg in singles:
         if leg.raw_edge() < MIN_LEG_EDGE:
             continue
-        keep = book.solo_keep()
+        keep = PAYOUT_KEEP if tax_mode == "pl_12" else book.solo_keep()
         net = leg.probability * leg.odd * keep - 1
         if net >= MIN_SOLO_EDGE:
             slips.append(AssembledSlip((leg.fixture_id,), keep))
             continue
-        if keep == KEEP_FULL:
+        if keep == KEEP_FULL or tax_mode == "pl_12":
             continue
         began = started.get(leg.fixture_id, now)
         if now - began > STAGE_FOR:

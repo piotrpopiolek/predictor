@@ -45,6 +45,7 @@ from predictor.services.advisor.telegram import (
 from predictor.services.advisor.tick import (
     LLM_NAME,
     POLL_SECONDS,
+    ensure_pool_strategies,
     ensure_strategy,
     next_poll,
     restore_llm_windows,
@@ -122,6 +123,7 @@ async def run_advisor(stop: asyncio.Event) -> None:
     try:
         async with factory() as session, session.begin():
             await ensure_strategy(session, LLM_NAME, "llm")
+            await ensure_pool_strategies(session)
             window, extra = await restore_llm_windows(session)
         windows = extra
         staging = LegStaging()

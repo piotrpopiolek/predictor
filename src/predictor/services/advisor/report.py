@@ -75,6 +75,9 @@ class BookLine:
     net_pnl: Decimal
     yield_net: Decimal | None
     balance: Decimal
+    solo_count: int = 0
+    ako_count: int = 0
+    ako_share: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +162,9 @@ def report_as_dict(report: YieldReport) -> dict[str, object]:
                 "net_pnl": _text(line.net_pnl),
                 "yield_net": _text(line.yield_net),
                 "balance": _text(line.balance),
+                "solo_count": line.solo_count,
+                "ako_count": line.ako_count,
+                "ako_share": _text(line.ako_share),
             }
             for line in report.books
         ],
@@ -283,6 +289,14 @@ def _book(strategy: StrategyView, coupons: Sequence[CouponView]) -> BookLine:
             for coupon in safe
         )
     )
+    counted = [
+        coupon for coupon in coupons if coupon.status in {"open", "won", "lost", "void"}
+    ]
+    solo = sum(1 for coupon in counted if len(coupon.legs) == 1)
+    ako_rows = [coupon for coupon in counted if _qualifying_ako(coupon)]
+    ako = len(ako_rows)
+    counted_stake = sum((coupon.stake for coupon in counted), _ZERO)
+    ako_stake = sum((coupon.stake for coupon in ako_rows), _ZERO)
     return BookLine(
         strategy_id=strategy.strategy_id,
         name=strategy.name,
@@ -295,6 +309,15 @@ def _book(strategy: StrategyView, coupons: Sequence[CouponView]) -> BookLine:
         net_pnl=pnl,
         yield_net=_ratio(pnl, stakes),
         balance=balance,
+        solo_count=solo,
+        ako_count=ako,
+        ako_share=_ratio(ako_stake, counted_stake),
+    )
+
+
+def _qualifying_ako(coupon: CouponView) -> bool:
+    return len(coupon.legs) >= 2 and all(
+        leg.odd >= Decimal("1.200") for leg in coupon.legs
     )
 
 

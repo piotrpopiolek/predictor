@@ -75,6 +75,9 @@ def test_portfolio_yield_uses_the_keep_and_skips_voids() -> None:
     assert model.avg_odd == Decimal("2.500")
     assert model.net_pnl == Decimal("24.00")
     assert model.yield_net == Decimal("1.2000")
+    assert model.solo_count == 1
+    assert model.ako_count == 1
+    assert model.ako_share == Decimal("0.5000")
     pair = report.pairs[0]
     assert pair.matches == 1
     assert pair.baseline_hits == 1

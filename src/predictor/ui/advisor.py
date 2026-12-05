@@ -263,10 +263,12 @@ def render_yield_report(report: YieldReport) -> str:
     · <a href="/advisor/browse">Tabele</a></p>
   <h1>Raport piaskownicy</h1>
   {_play_line(report)}
-  <p>Yield netto to zysk po współczynniku 0,88 podzielony przez stawki kuponów
-  wygranych i przegranych. Kupon nieważny oddaje stawkę i nie wchodzi do yieldu.
-  Średni kurs to średnia arytmetyczna kursu łącznego kuponów wygranych i
-  przegranych. Saldo odejmuje też stawki otwartych kuponów.</p>
+  <p>Yield netto to zysk po podatku zapisanym na kuponie, podzielony przez stawki
+  kuponów wygranych i przegranych. Kupon nieważny oddaje stawkę i nie wchodzi
+  do yieldu. Średni kurs to średnia arytmetyczna kursu łącznego kuponów
+  wygranych i przegranych. Saldo odejmuje też stawki otwartych kuponów.
+  SOLO to kupony z jedną nogą, AKO to kupony z co najmniej dwiema nogami
+  o kursie każdej co najmniej 1,20. Udział AKO to ich stawka w obrocie.</p>
   <nav>{_period_nav(report.period)}</nav>
   <h2>Portfele</h2>
   <table>
@@ -275,6 +277,7 @@ def render_yield_report(report: YieldReport) -> str:
         <th>Strategia</th><th>Kupony</th><th>Trafienia</th><th>Trafność</th>
         <th>Śr. kurs</th><th>Stawka</th><th>Zysk netto</th>
         <th>Yield netto</th><th>Saldo</th>
+        <th>SOLO</th><th>AKO</th><th>Udział AKO</th>
       </tr>
     </thead>
     <tbody>{rows}</tbody>
@@ -534,6 +537,9 @@ def _book_row(line: BookLine) -> str:
         f"<td>{_money(line.net_pnl)}</td>"
         f"<td>{_pct(line.yield_net)}</td>"
         f"<td>{_money(line.balance)}</td>"
+        f"<td>{line.solo_count}</td>"
+        f"<td>{line.ako_count}</td>"
+        f"<td>{_pct(line.ako_share)}</td>"
         "</tr>"
     )
 

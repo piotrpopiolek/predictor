@@ -96,10 +96,13 @@ def test_advisor_settings_load(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ADVISOR_RECOMMENDATION_LOSS_LIMIT", "100")
     monkeypatch.setenv("ADVISOR_OPERATOR_HOURS", "8-22")
     monkeypatch.setenv("ADVISOR_RECOMMENDATION_LEAGUES", "")
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("ADVISOR_TAX_MODE", raising=False)
     settings = load_advisor_settings()
     assert isinstance(settings, AdvisorSettings)
     assert settings.llm_provider == "google"
-    assert settings.llm_model == "gemini-3.5-flash-lite"
+    assert settings.llm_model == "gemini-4-hydrogen"
+    assert settings.advisor_tax_mode == "betclic_2_0"
     assert settings.llm_timeout_seconds == 20
     assert settings.llm_api_key.get_secret_value() == "secret"
     assert settings.recommendation_stake == Decimal("20")

@@ -94,6 +94,7 @@ def playable_candidate(
     rejected: frozenset[StateKey],
     for_llm: bool = False,
     min_odd: Decimal = MIN_ANALYSIS_ODD,
+    apply_prompt_gate: bool = True,
 ) -> CycleCandidate | None:
     """Build a priced Over N+0.5 leg, or None when the match is not playable.
 
@@ -142,12 +143,16 @@ def playable_candidate(
         or quote.odd < floor
     ):
         return None
-    if for_llm and prompt_gate_misses(
-        period=play.period,
-        n=play.n,
-        minute=match_minute(match.status_short, match.elapsed, match.extra),
-        odd=quote.odd,
-        favorite_odd=match.favorite_odd,
+    if (
+        for_llm
+        and apply_prompt_gate
+        and prompt_gate_misses(
+            period=play.period,
+            n=play.n,
+            minute=match_minute(match.status_short, match.elapsed, match.extra),
+            odd=quote.odd,
+            favorite_odd=match.favorite_odd,
+        )
     ):
         return None
     key = (

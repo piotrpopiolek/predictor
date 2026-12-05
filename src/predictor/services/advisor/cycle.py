@@ -109,6 +109,7 @@ class CycleRequest:
     recommend: bool = False
     recommendation_stake: Decimal | None = None
     recommendation_fixtures: frozenset[int] = frozenset()
+    tax_mode: str = "betclic_2_0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -718,7 +719,13 @@ async def _p9_slips(
             if leg.fixture_id not in rejected
             and _stage_still_valid(leg, by_id.get(leg.fixture_id))
         )
-    assembly = assemble_coupons(bets, book, now=cycle.finished_at, staged=prior)
+    assembly = assemble_coupons(
+        bets,
+        book,
+        now=cycle.finished_at,
+        staged=prior,
+        tax_mode=request.tax_mode,
+    )
     if staging is not None:
         staging.replace(request.strategy_id, assembly.staged)
     held: dict[int, StagedLeg] = {leg.fixture_id: leg for leg in prior}

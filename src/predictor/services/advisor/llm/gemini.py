@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Mapping
 from typing import Any
 
@@ -75,15 +76,7 @@ class GeminiProvider:
         return await client.aio.models.generate_content(
             model=self.model,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_json_schema=dict(response_schema),
-                temperature=0,
-                http_options=types.HttpOptions(
-                    timeout=int(timeout * 1000),
-                    retry_options=types.HttpRetryOptions(attempts=_ATTEMPTS),
-                ),
-            ),
+            config=_content_config(types, timeout, response_schema),
         )
 
     def _new_client(self) -> Any:
@@ -92,6 +85,30 @@ class GeminiProvider:
         client = genai.Client(api_key=self._api_key)
         self._client = client
         return client
+
+
+def _content_config(
+    types: Any, timeout: float, response_schema: Mapping[str, Any]
+) -> Any:
+    """JSON config. A thinking level is set only when this SDK build accepts it."""
+    options: dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "response_json_schema": dict(response_schema),
+        "temperature": 0,
+        "http_options": types.HttpOptions(
+            timeout=int(timeout * 1000),
+            retry_options=types.HttpRetryOptions(attempts=_ATTEMPTS),
+        ),
+    }
+    thinking = getattr(types, "ThinkingConfig", None)
+    if thinking is not None:
+        with contextlib.suppress(TypeError):
+            options["thinking_config"] = thinking(thinking_level="low")
+    try:
+        return types.GenerateContentConfig(**options)
+    except TypeError:
+        options.pop("thinking_config", None)
+        return types.GenerateContentConfig(**options)
 
 
 def _model_version(response: Any, requested: str) -> str:

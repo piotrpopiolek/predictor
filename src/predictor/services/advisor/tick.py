@@ -30,13 +30,20 @@ from predictor.services.advisor.candidates import (
     candidate_signature,
     fixtures_needing_odds_refresh,
     playable_candidate,
+    select_strategy_snapshots,
 )
 from predictor.services.advisor.cycle import CycleCandidate, CycleRequest, run_cycle
 from predictor.services.advisor.domain import (
     MAX_MINUTE_REGULATION,
     MIN_ANALYSIS_ODD,
+    POOL_QUOTE_MAX_AGE,
     QUOTE_MAX_AGE,
+    RULE_DIFF2_LEAGUE,
+    RULE_FAVORITE_LOSING_V2,
+    RULE_HIGH_O25_DRAW,
+    RULE_TIE_DEFICIT_V2,
     PlayLimits,
+    PoolFacts,
     WaitMark,
     wait_reopen,
 )
@@ -44,7 +51,12 @@ from predictor.services.advisor.langfuse import TraceSink
 from predictor.services.advisor.llm.protocol import LlmProvider
 from predictor.services.advisor.llm.validate import PricedCandidate, review_model_output
 from predictor.services.advisor.odds_refresh import enqueue_odds_refresh
-from predictor.services.advisor.prompts.cycle import PROMPT_VERSION, render_cycle_prompt
+from predictor.services.advisor.prompts.cycle import (
+    PROMPT_V9,
+    PROMPT_VERSION,
+    render_cycle_prompt,
+    render_v9_prompt,
+)
 from predictor.services.advisor.recommend import (
     RecommendationSetup,
     inactive_reason,
@@ -61,6 +73,8 @@ from predictor.services.advisor.sql import (
     last_signature,
     last_wait_evals,
     latest_over_under,
+    load_over_odd_changes,
+    load_pool_facts,
     open_fixture_ids,
     rejected_states,
 )
@@ -83,6 +97,19 @@ POLL_SECONDS = 15
 BASELINE_NAME = "baseline"
 LLM_NAME = SANDBOX_LLM_NAME
 _BOARD_RULES = ["favorite_losing", "tie_deficit"]
+_POOL_RULES = frozenset(
+    {
+        RULE_DIFF2_LEAGUE,
+        RULE_HIGH_O25_DRAW,
+        RULE_FAVORITE_LOSING_V2,
+        RULE_TIE_DEFICIT_V2,
+    }
+)
+_POOL_BOOKS = (
+    ("sandbox-llm-a-diff2", (RULE_DIFF2_LEAGUE,)),
+    ("sandbox-llm-b-wide", (RULE_DIFF2_LEAGUE, RULE_HIGH_O25_DRAW)),
+    ("sandbox-llm-c-fav-v2", (RULE_FAVORITE_LOSING_V2, RULE_TIE_DEFICIT_V2)),
+)
 _ACTIVE = frozenset({"sandbox", "promoted"})
 
 
@@ -126,6 +153,8 @@ class StrategyBook:
     max_minute_regulation: int
     max_minute_extra: int
     wait_minutes: int
+    candidate_rules: tuple[str, ...] = ()
+    prompt_version: str = "p8"
 
 
 @dataclass
@@ -215,16 +244,45 @@ async def run_tick(
             books = await _active_llm(session)
             quotes = await latest_over_under(
                 session,
-                [item.fixture_id for item in selected],
+                [match.fixture_id for match in matches],
             )
+            facts: dict[int, PoolFacts] = {}
+            if any(_uses_pool(book.candidate_rules) for book in books):
+                facts = await load_pool_facts(
+                    session,
+                    [match.fixture_id for match in matches],
+                    now=now,
+                )
             baseline_candidates = await _playable(
                 session, baseline, selected, quotes, now, for_llm=False
             )
             prepared = []
             live_by_id = {match.fixture_id: match for match in matches}
             for book in books:
+                snaps = selected
+                prompt_gate = True
+                quote_age = QUOTE_MAX_AGE
+                if _uses_pool(book.candidate_rules):
+                    snaps = select_strategy_snapshots(
+                        matches,
+                        book.candidate_rules,
+                        facts=facts,
+                        quotes=quotes,
+                        now=now,
+                        first_legs=legs,
+                        opening_leg_ids=openings,
+                    )
+                    prompt_gate = False
+                    quote_age = POOL_QUOTE_MAX_AGE
                 candidates = await _playable(
-                    session, book, selected, quotes, now, for_llm=True
+                    session,
+                    book,
+                    snaps,
+                    quotes,
+                    now,
+                    for_llm=True,
+                    apply_prompt_gate=prompt_gate,
+                    max_quote_age=quote_age,
                 )
                 opened = await open_fixture_ids(session, book.strategy_id)
                 marks = await last_wait_evals(session, book.strategy_id)
@@ -272,6 +330,8 @@ async def run_tick(
             and league_allowed(item.league_id, recommendation, untracked=ignored)
         )
         windows = extra_windows if extra_windows is not None else {}
+        detail_cache: dict[int, dict[str, Any]] = {}
+        odd_cache: dict[int, Decimal] = {}
         for index, (book, candidates, opened, marks, subs) in enumerate(prepared):
             if index == 0:
                 own = window
@@ -311,18 +371,30 @@ async def run_tick(
                 and item.fixture_id not in reco_open
                 and league_allowed(item.league_id, recommendation, untracked=ignored)
             )
-            details = await _match_details(
-                engine, [item.fixture_id for item in candidates]
-            )
+            fixture_ids = [item.fixture_id for item in candidates]
+            details = await _cached_details(engine, fixture_ids, detail_cache)
             async with session.begin():
                 first_odds = await first_period_over(session, candidates)
-            prompt, body = render_cycle_prompt(
-                candidates,
-                min_combined_odd=book.min_odd,
-                max_legs=book.max_legs,
-                match_details=details,
-                first_odds=first_odds,
-            )
+                odd_changes = await _cached_odd_changes(
+                    session, fixture_ids, quotes, now, odd_cache
+                )
+            if book.prompt_version == PROMPT_V9:
+                prompt, body = render_v9_prompt(
+                    candidates,
+                    match_details=details,
+                    first_odds=first_odds,
+                    odd_changes=odd_changes,
+                )
+                prompt_version = PROMPT_V9
+            else:
+                prompt, body = render_cycle_prompt(
+                    candidates,
+                    min_combined_odd=book.min_odd,
+                    max_legs=book.max_legs,
+                    match_details=details,
+                    first_odds=first_odds,
+                )
+                prompt_version = PROMPT_VERSION
             recommend = book.status == "promoted" and gate is None
             outcome = await run_cycle(
                 session,
@@ -332,7 +404,7 @@ async def run_tick(
                     strategy_id=book.strategy_id,
                     strategy_version_id=book.version_id,
                     mode="recommendation" if recommend else "sandbox",
-                    prompt_version=PROMPT_VERSION,
+                    prompt_version=prompt_version,
                     prompt=prompt,
                     input_json=body,
                     candidates=tuple(candidates),
@@ -344,6 +416,7 @@ async def run_tick(
                         None if recommendation is None else recommendation.stake
                     ),
                     recommendation_fixtures=allowed,
+                    tax_mode=settings.advisor_tax_mode,
                 ),
                 clock=lambda: now,
                 traces=traces,
@@ -610,6 +683,8 @@ async def _active_llm(session: AsyncSession) -> list[StrategyBook]:
                 max_minute_regulation=version.max_minute_regulation,
                 max_minute_extra=version.max_minute_extra,
                 wait_minutes=version.wait_minutes,
+                candidate_rules=tuple(version.candidate_rules),
+                prompt_version=version.prompt_version or PROMPT_VERSION,
             )
         )
     if books:
@@ -626,7 +701,7 @@ async def _align_llm_prompt_version(
     versions are left alone.
     """
     current = version.prompt_version
-    if current == PROMPT_VERSION or current == "summary":
+    if current in {PROMPT_VERSION, PROMPT_V9, "summary"}:
         return version
     bumped = AdvisorStrategyVersion(
         strategy_id=version.strategy_id,
@@ -643,6 +718,64 @@ async def _align_llm_prompt_version(
     session.add(bumped)
     await session.flush()
     return bumped
+
+
+async def ensure_pool_strategies(session: AsyncSession) -> tuple[StrategyBook, ...]:
+    """Create sandbox A, B and C when those names are missing. Do not unpause."""
+    books: list[StrategyBook] = []
+    for name, rules in _POOL_BOOKS:
+        books.append(await _ensure_named_pool(session, name, rules))
+    return tuple(books)
+
+
+async def _ensure_named_pool(
+    session: AsyncSession, name: str, rules: tuple[str, ...]
+) -> StrategyBook:
+    row = await session.scalar(
+        select(AdvisorStrategy).where(AdvisorStrategy.name == name)
+    )
+    if row is None:
+        row = AdvisorStrategy(name=name, kind="llm", status="sandbox")
+        session.add(row)
+        await session.flush()
+    version = await session.scalar(
+        select(AdvisorStrategyVersion)
+        .where(AdvisorStrategyVersion.strategy_id == row.id)
+        .order_by(AdvisorStrategyVersion.version_no.desc())
+        .limit(1)
+    )
+    if version is None:
+        version = AdvisorStrategyVersion(
+            strategy_id=row.id,
+            version_no=1,
+            prompt_version=PROMPT_V9,
+            min_combined_odd=Decimal("1.350"),
+            max_legs=2,
+            max_minute_regulation=75,
+            max_minute_extra=110,
+            wait_minutes=6,
+            candidate_rules=list(rules),
+            notes=f"pool {name}",
+        )
+        session.add(version)
+        await session.flush()
+    return StrategyBook(
+        strategy_id=row.id,
+        version_id=version.id,
+        kind=row.kind,
+        status=row.status,
+        min_odd=version.min_combined_odd,
+        max_legs=version.max_legs,
+        max_minute_regulation=version.max_minute_regulation,
+        max_minute_extra=version.max_minute_extra,
+        wait_minutes=version.wait_minutes,
+        candidate_rules=tuple(version.candidate_rules),
+        prompt_version=version.prompt_version or PROMPT_V9,
+    )
+
+
+def _uses_pool(rules: tuple[str, ...]) -> bool:
+    return any(rule in _POOL_RULES for rule in rules)
 
 
 async def ensure_strategy(session: AsyncSession, name: str, kind: str) -> StrategyBook:
@@ -703,7 +836,47 @@ async def ensure_strategy(session: AsyncSession, name: str, kind: str) -> Strate
         max_minute_regulation=version.max_minute_regulation,
         max_minute_extra=version.max_minute_extra,
         wait_minutes=version.wait_minutes,
+        candidate_rules=tuple(version.candidate_rules),
+        prompt_version=version.prompt_version or PROMPT_VERSION,
     )
+
+
+async def _cached_details(
+    engine: AsyncEngine,
+    fixture_ids: Sequence[int],
+    cache: dict[int, dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    missing = [fixture_id for fixture_id in fixture_ids if fixture_id not in cache]
+    if missing:
+        cache.update(await _match_details(engine, missing))
+    return {
+        fixture_id: cache[fixture_id]
+        for fixture_id in fixture_ids
+        if fixture_id in cache
+    }
+
+
+async def _cached_odd_changes(
+    session: AsyncSession,
+    fixture_ids: Sequence[int],
+    quotes: dict[int, tuple[OverUnderRow, ...]],
+    now: datetime,
+    cache: dict[int, Decimal],
+) -> dict[int, Decimal]:
+    missing = [fixture_id for fixture_id in fixture_ids if fixture_id not in cache]
+    if missing:
+        subset = {
+            fixture_id: quotes[fixture_id]
+            for fixture_id in missing
+            if fixture_id in quotes
+        }
+        found = await load_over_odd_changes(session, subset, now=now)
+        cache.update(found)
+    return {
+        fixture_id: cache[fixture_id]
+        for fixture_id in fixture_ids
+        if fixture_id in cache
+    }
 
 
 async def _match_details(
@@ -730,11 +903,13 @@ async def _playable(
     now: datetime,
     *,
     for_llm: bool,
+    apply_prompt_gate: bool = True,
+    max_quote_age: timedelta = QUOTE_MAX_AGE,
 ) -> tuple[CycleCandidate, ...]:
     limits = PlayLimits(
         max_minute_regulation=book.max_minute_regulation,
         max_minute_extra=book.max_minute_extra,
-        max_quote_age=QUOTE_MAX_AGE,
+        max_quote_age=max_quote_age,
     )
     opened = await open_fixture_ids(session, book.strategy_id)
     rejected = await rejected_states(session, book.strategy_id)
@@ -752,6 +927,7 @@ async def _playable(
             rejected=rejected,
             for_llm=for_llm,
             min_odd=floor,
+            apply_prompt_gate=apply_prompt_gate,
         )
         if candidate is not None:
             chosen.append(candidate)
