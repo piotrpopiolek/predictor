@@ -9,7 +9,6 @@ from decimal import ROUND_HALF_UP, Decimal
 from predictor.constants import PAYOUT_KEEP
 from predictor.services.advisor.candidates import (
     MatchSnapshot,
-    lone_candidate_allowed,
     playable_candidate,
 )
 from predictor.services.advisor.cycle import CycleCandidate
@@ -558,65 +557,6 @@ def test_prompt_gate_blocks_llm_but_not_baseline() -> None:
             for_llm=True,
         )
         is None
-    )
-
-
-def test_lone_candidate_allowed_needs_strong_regulation_single() -> None:
-    weak = CycleCandidate(
-        fixture_id=1,
-        period="regulation",
-        goals_home=0,
-        goals_away=1,
-        ordinal=2,
-        candidate_rule="favorite_losing",
-        odd=Decimal("1.79"),
-        n=1,
-    )
-    strong = CycleCandidate(
-        fixture_id=1,
-        period="regulation",
-        goals_home=0,
-        goals_away=1,
-        ordinal=2,
-        candidate_rule="favorite_losing",
-        odd=Decimal("1.80"),
-        n=1,
-    )
-    et = CycleCandidate(
-        fixture_id=2,
-        period="extra_time",
-        goals_home=1,
-        goals_away=1,
-        ordinal=1,
-        candidate_rule="favorite_losing",
-        odd=Decimal("2.50"),
-        n=0,
-    )
-    floor = Decimal("1.600")
-    assert lone_candidate_allowed((), min_combined_odd=floor) is True
-    assert lone_candidate_allowed((strong,), min_combined_odd=floor) is True
-    assert lone_candidate_allowed((weak,), min_combined_odd=floor) is False
-    assert lone_candidate_allowed((et,), min_combined_odd=floor) is False
-    assert lone_candidate_allowed((weak, et), min_combined_odd=floor) is True
-    high_floor = Decimal("1.900")
-    assert lone_candidate_allowed((strong,), min_combined_odd=high_floor) is False
-    assert (
-        lone_candidate_allowed(
-            (
-                CycleCandidate(
-                    fixture_id=1,
-                    period="regulation",
-                    goals_home=0,
-                    goals_away=1,
-                    ordinal=2,
-                    candidate_rule="favorite_losing",
-                    odd=Decimal("1.900"),
-                    n=1,
-                ),
-            ),
-            min_combined_odd=high_floor,
-        )
-        is True
     )
 
 

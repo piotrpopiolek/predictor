@@ -154,7 +154,6 @@ def test_note_renders_gaps_or_the_decision() -> None:
                 LlmGap.PERIOD_GOALS,
                 LlmGap.FAVORITE_ODD,
                 LlmGap.SHORT_LATE,
-                LlmGap.LONE_WEAK,
             ),
             minute_limit=80,
             line="1.5",
@@ -164,7 +163,7 @@ def test_note_renders_gaps_or_the_decision() -> None:
     assert "3 lub więcej goli w okresie" in gates
     assert "faworyt bez kursu prematch albo z kursem od 2,00" in gates
     assert "kurs poniżej 1,200 po 60. minucie" in gates
-    assert "jedyny kandydat za słaby na singiel" in gates
+    assert "jedyny kandydat za słaby na singiel" not in gates
     ready = render_llm_note(
         LlmNote(
             gaps=(),

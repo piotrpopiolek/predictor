@@ -27,7 +27,6 @@ _GAPS = {
     LlmGap.SHORT_LATE: (
         f"kurs poniżej {_SHORT} po {LLM_SHORT_ODD_AFTER_MINUTE}. minucie"
     ),
-    LlmGap.LONE_WEAK: "jedyny kandydat za słaby na singiel",
     LlmGap.OPEN_COUPON: "mecz już na otwartym kuponie",
     LlmGap.REJECTED: "ten wynik został odrzucony",
     LlmGap.PENALTIES: "rzuty karne",

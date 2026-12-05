@@ -66,7 +66,6 @@ class LlmGap(StrEnum):
     PERIOD_GOALS = "period_goals"
     FAVORITE_ODD = "favorite_odd"
     SHORT_LATE = "short_late"
-    LONE_WEAK = "lone_weak"
     OPEN_COUPON = "open_coupon"
     REJECTED = "rejected"
     PENALTIES = "penalties"
@@ -248,10 +247,10 @@ async def load_llm_notes(
     candidate_ids: set[int] | None = None,
     now: datetime | None = None,
 ) -> dict[int, LlmNote]:
-    """Notes for the listed matches. Candidate ids default to the next-goal rule.
+    """Notes for the listed matches.
 
-    (``LONE_WEAK``) is evaluated on the full next-goal board, not only on
-    ``matches``, so a match page does not get a false lone-candidate gap.
+    Candidate ids default to the next-goal rule on the live board. The
+    returned notes are limited to ``matches``.
     """
     if not matches:
         return {}

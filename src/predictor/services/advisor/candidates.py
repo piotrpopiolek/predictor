@@ -14,7 +14,6 @@ from decimal import Decimal
 from predictor.services.advisor.cycle import CycleCandidate
 from predictor.services.advisor.domain import (
     LLM_MAX_FAVORITE_ODD,
-    LLM_SINGLE_MIN_ODD,
     LLM_STATUSES,
     MIN_ANALYSIS_ODD,
     CandidateView,
@@ -171,20 +170,6 @@ def playable_candidate(
         n=play.n,
         under_odd=quote.under_odd,
     )
-
-
-def lone_candidate_allowed(
-    candidates: Sequence[CycleCandidate],
-    *,
-    min_combined_odd: Decimal,
-) -> bool:
-    """Whether a candidate set may call the model. Empty or 2+ always ok."""
-    if len(candidates) != 1:
-        return True
-    sole = candidates[0]
-    if sole.period != Period.REGULATION.value:
-        return False
-    return sole.odd >= max(min_combined_odd, LLM_SINGLE_MIN_ODD)
 
 
 _LEGACY_RULES = frozenset({"favorite_losing", "tie_deficit"})
