@@ -24,6 +24,7 @@ from predictor.models.advisor import (
     AdvisorStrategyVersion,
 )
 from predictor.schemas.advisor import AdvisorSettings
+from predictor.services.advisor.assembler import LegStaging
 from predictor.services.advisor.candidates import (
     MatchSnapshot,
     candidate_signature,
@@ -197,6 +198,7 @@ async def run_tick(
     recommendation: RecommendationSetup | None = None,
     traces: TraceSink | None = None,
     redact_secrets: tuple[str, ...] = (),
+    staging: LegStaging | None = None,
 ) -> bool:
     """Place baseline coupons and, when the window is due, call the model once.
 
@@ -346,6 +348,7 @@ async def run_tick(
                 clock=lambda: now,
                 traces=traces,
                 redact_secrets=redact_secrets,
+                staging=staging,
             )
             if outcome.detail == "below_threshold":
                 own.hold_for_retry(now)

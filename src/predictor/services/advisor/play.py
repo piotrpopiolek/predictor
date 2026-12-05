@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from predictor.constants import PAYOUT_KEEP, SANDBOX_LLM_NAME
+from predictor.constants import SANDBOX_LLM_NAME
 from predictor.models.advisor import (
     AdvisorCoupon,
     AdvisorCouponEvent,
@@ -320,7 +320,7 @@ async def _insert_account_coupon(
                 proposed_stake=coupon.stake,
                 combined_odd=combined,
                 proposed_combined_odd=coupon.combined_odd,
-                payout_keep=PAYOUT_KEEP,
+                payout_keep=coupon.payout_keep,
                 placed_at=now,
                 created_at=now,
             )

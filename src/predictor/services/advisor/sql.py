@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from predictor.constants import FINISHED_FIXTURE_STATUSES
 from predictor.models.advisor import (
+    AdvisorCoupon,
     AdvisorCycle,
     AdvisorDecision,
     AdvisorLeg,
@@ -23,6 +24,7 @@ from predictor.models.catalog import League, OddsBet, OddsLiveBet
 from predictor.models.children import FixtureStatistic
 from predictor.models.fixtures import Fixture
 from predictor.models.odds import FixtureOdds, FixtureOddsLive
+from predictor.services.advisor.assembler import AKO_MIN_ODD, BookTax
 from predictor.services.advisor.domain import (
     EXTRA_TIME_OVER_UNDER,
     REGULATION_OVER_UNDER,
@@ -37,6 +39,9 @@ from predictor.services.advisor.domain import (
 
 _OVER25_MARKET = "goals over/under"
 _OVER25_LABEL = "over 2.5"
+_TAX_STATUSES = ("open", "won", "lost", "void")
+_TAX_LOOKBACK = timedelta(days=365)
+_TAX_LIMIT = 5000
 _LIVE_STAT_PERIODS = ("FT", "2H")
 _LIVE_STAT_TYPES = (
     "Shots on Goal",
@@ -493,6 +498,51 @@ async def last_wait_evals(
             detail=_detail_for_fixture(raw, int(fixture_id)),
         )
     return marks
+
+
+async def strategy_tax_book(
+    session: AsyncSession, strategy_id: int, now: datetime
+) -> BookTax:
+    """Turnover and qualifying AKO stake over the last year, at most 5000 coupons."""
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    coupons = (
+        await session.execute(
+            select(AdvisorCoupon.id, AdvisorCoupon.stake)
+            .join(
+                AdvisorStrategyVersion,
+                AdvisorCoupon.strategy_version_id == AdvisorStrategyVersion.id,
+            )
+            .where(AdvisorStrategyVersion.strategy_id == strategy_id)
+            .where(AdvisorCoupon.mode == "sandbox")
+            .where(AdvisorCoupon.status.in_(_TAX_STATUSES))
+            .where(AdvisorCoupon.placed_at >= now - _TAX_LOOKBACK)
+            .order_by(AdvisorCoupon.placed_at.desc(), AdvisorCoupon.id.desc())
+            .limit(_TAX_LIMIT)
+        )
+    ).all()
+    if not coupons:
+        return BookTax(Decimal(0), Decimal(0))
+    ids = [int(coupon_id) for coupon_id, _stake in coupons]
+    legs = (
+        await session.execute(
+            select(AdvisorLeg.coupon_id, AdvisorLeg.odd).where(
+                AdvisorLeg.coupon_id.in_(ids)
+            )
+        )
+    ).all()
+    odds: dict[int, list[Decimal]] = {}
+    for coupon_id, odd in legs:
+        odds.setdefault(int(coupon_id), []).append(Decimal(str(odd)))
+    turnover = Decimal(0)
+    ako = Decimal(0)
+    for coupon_id, stake in coupons:
+        amount = Decimal(str(stake))
+        turnover += amount
+        prices = odds.get(int(coupon_id), [])
+        if len(prices) >= 2 and all(price >= AKO_MIN_ODD for price in prices):
+            ako += amount
+    return BookTax(turnover, ako)
 
 
 async def load_pool_facts(

@@ -27,6 +27,12 @@ from predictor.models.advisor import (
 )
 from predictor.models.fixtures import Fixture
 from predictor.schemas.advisor import AdvisorSettings, CandidateDecision, LlmDecision
+from predictor.services.advisor.assembler import (
+    BetLeg,
+    LegStaging,
+    StagedLeg,
+    assemble_coupons,
+)
 from predictor.services.advisor.budget import (
     budget_allows,
     call_cost,
@@ -63,6 +69,7 @@ from predictor.services.advisor.sandbox import (
     place_sandbox_coupons,
     reply_slips,
 )
+from predictor.services.advisor.sql import strategy_tax_book
 from predictor.services.advisor.telegram import (
     KIND_DECISION_WAIT,
     enqueue,
@@ -140,6 +147,7 @@ async def run_cycle(
     clock: Callable[[], datetime] = _clock,
     traces: TraceSink | None = None,
     redact_secrets: tuple[str, ...] = (),
+    staging: LegStaging | None = None,
 ) -> CycleOutcome:
     """Append one cycle and commit it.
 
@@ -167,6 +175,7 @@ async def run_cycle(
             clock=clock,
             traces=traces,
             redact_secrets=redact_secrets,
+            staging=staging,
         )
     if traces is not None and outcome.cycle_id is not None:
         await deliver_trace(session, traces, outcome.cycle_id)
@@ -182,6 +191,7 @@ async def _run_locked(
     clock: Callable[[], datetime],
     traces: TraceSink | None,
     redact_secrets: tuple[str, ...],
+    staging: LegStaging | None = None,
 ) -> CycleOutcome:
     now = clock()
     estimated = estimate_call_cost(
@@ -240,6 +250,8 @@ async def _run_locked(
         set(request.open_fixture_ids),
         min_odd=request.min_odd,
         max_legs=request.max_legs,
+        prompt_version=request.prompt_version,
+        contexts=_detail_contexts(request.input_json),
     )
     cost = call_cost(
         completion.input_tokens,
@@ -278,6 +290,7 @@ async def _run_locked(
         coupon_fixtures,
         export=None if traces is None else _export(cycle, redact_secrets),
         redact_secrets=redact_secrets,
+        staging=staging,
     )
     return CycleOutcome(
         True,
@@ -346,6 +359,7 @@ async def _commit_cycle(
     coupon_fixtures: Sequence[Sequence[int]] = (),
     export: TraceExport | None = None,
     redact_secrets: tuple[str, ...] = (),
+    staging: LegStaging | None = None,
 ) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
     skipped: list[int] = []
     coupon_ids: tuple[int, ...] = ()
@@ -359,14 +373,19 @@ async def _commit_cycle(
                     stored.add(decision.fixture_id)
                 else:
                     skipped.append(decision.fixture_id)
+            prepared = None
+            if request.prompt_version == _P9 and cycle.validation_status == "ok":
+                prepared = await _p9_slips(
+                    session, cycle, request, stored, decisions, staging
+                )
             coupon_ids = await _place_if_sandbox(
-                session, cycle, request, stored, coupon_fixtures
+                session, cycle, request, stored, coupon_fixtures, prepared
             )
             label = decision_label(
                 cycle.validation_status,
                 tuple(item.decision for item in decisions),
             )
-            reco = _recommendation_slips(request, stored, coupon_fixtures)
+            reco = _recommendation_slips(request, stored, coupon_fixtures, prepared)
             waiting = recommendation_waits(
                 recommend=request.recommend,
                 validation_status=cycle.validation_status,
@@ -439,7 +458,19 @@ def _recommendation_slips(
     request: CycleRequest,
     stored: set[int],
     coupon_fixtures: Sequence[Sequence[int]],
+    prepared: Sequence[SandboxSlip] | None = None,
 ) -> tuple[SandboxSlip, ...]:
+    if prepared is not None:
+        return tuple(
+            slip
+            for slip in prepared
+            if slip.legs
+            and all(
+                leg.fixture_id in request.recommendation_fixtures
+                and leg.fixture_id in stored
+                for leg in slip.legs
+            )
+        )
     allowed = [
         fixtures
         for fixtures in coupon_fixtures
@@ -629,12 +660,110 @@ async def _score_or_period_changed(session: AsyncSession, coupons: object) -> bo
     return False
 
 
+_P9 = "p9"
+
+
+def _detail_contexts(body: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    found: dict[int, dict[str, Any]] = {}
+    rows = body.get("candidates")
+    if not isinstance(rows, list):
+        return found
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        fixture_id = item.get("fixture_id")
+        detail = item.get("detail")
+        if isinstance(fixture_id, int) and isinstance(detail, dict):
+            found[fixture_id] = detail
+    return found
+
+
+async def _p9_slips(
+    session: AsyncSession,
+    cycle: AdvisorCycle,
+    request: CycleRequest,
+    stored: set[int],
+    decisions: Sequence[CandidateDecision],
+    staging: LegStaging | None,
+) -> tuple[SandboxSlip, ...]:
+    """Coupons from calibrated probabilities, not from the model reply."""
+    if cycle.finished_at is None:
+        return ()
+    book = await strategy_tax_book(session, request.strategy_id, cycle.finished_at)
+    by_id = {item.fixture_id: item for item in request.candidates}
+    rejected = {item.fixture_id for item in decisions if item.decision == "reject"}
+    bets: list[BetLeg] = []
+    for decision in decisions:
+        if decision.decision != "bet" or decision.fixture_id not in stored:
+            continue
+        context = by_id.get(decision.fixture_id)
+        if context is None:
+            continue
+        bets.append(
+            BetLeg(
+                fixture_id=context.fixture_id,
+                odd=context.odd,
+                probability=decision.estimated_probability,
+                goals_home=context.goals_home,
+                goals_away=context.goals_away,
+                period=context.period,
+            )
+        )
+    prior = ()
+    if staging is not None:
+        prior = tuple(
+            leg
+            for leg in staging.peek(request.strategy_id)
+            if leg.fixture_id not in rejected
+            and _stage_matches(leg, by_id.get(leg.fixture_id))
+        )
+    assembly = assemble_coupons(bets, book, now=cycle.finished_at, staged=prior)
+    if staging is not None:
+        staging.replace(request.strategy_id, assembly.staged)
+    slips: list[SandboxSlip] = []
+    for slip in assembly.slips:
+        if any(fid not in by_id or fid not in stored for fid in slip.fixture_ids):
+            continue
+        slips.append(
+            SandboxSlip(
+                tuple(
+                    _leg_snapshot(by_id[fixture_id]) for fixture_id in slip.fixture_ids
+                ),
+                payout_keep=slip.payout_keep,
+            )
+        )
+    return tuple(slips)
+
+
+def _stage_matches(leg: StagedLeg, candidate: CycleCandidate | None) -> bool:
+    if candidate is None:
+        return False
+    return (
+        candidate.odd == leg.odd
+        and candidate.goals_home == leg.goals_home
+        and candidate.goals_away == leg.goals_away
+        and candidate.period == leg.period
+    )
+
+
+def _leg_snapshot(candidate: CycleCandidate) -> LegSnapshot:
+    return LegSnapshot(
+        fixture_id=candidate.fixture_id,
+        period=candidate.period,
+        goals_home=candidate.goals_home,
+        goals_away=candidate.goals_away,
+        odd=candidate.odd,
+        n=candidate.n,
+    )
+
+
 async def _place_if_sandbox(
     session: AsyncSession,
     cycle: AdvisorCycle,
     request: CycleRequest,
     stored: set[int],
     coupon_fixtures: Sequence[Sequence[int]],
+    prepared: Sequence[SandboxSlip] | None = None,
 ) -> tuple[int, ...]:
     """Virtual book is committed before a recommendation wait.
 
@@ -647,7 +776,11 @@ async def _place_if_sandbox(
         return ()
     if cycle.finished_at is None:
         return ()
-    slips = reply_slips(coupon_fixtures, request.candidates, stored)
+    slips = (
+        prepared
+        if prepared is not None
+        else reply_slips(coupon_fixtures, request.candidates, stored)
+    )
     if not slips:
         return ()
     placement = await place_sandbox_coupons(

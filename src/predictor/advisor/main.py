@@ -19,6 +19,7 @@ from predictor.models.advisor import AdvisorCycle
 from predictor.postgres import make_async_engine, make_session_factory
 from predictor.schemas.advisor import AdvisorSettings, load_advisor_settings
 from predictor.schemas.settings import SettingsError, load_settings
+from predictor.services.advisor.assembler import LegStaging
 from predictor.services.advisor.budget import (
     budget_allows,
     call_cost,
@@ -123,6 +124,7 @@ async def run_advisor(stop: asyncio.Event) -> None:
             await ensure_strategy(session, LLM_NAME, "llm")
             window, extra = await restore_llm_windows(session)
         windows = extra
+        staging = LegStaging()
         while not stop.is_set():
             now = datetime.now(UTC)
             async with factory() as session, session.begin():
@@ -142,6 +144,7 @@ async def run_advisor(stop: asyncio.Event) -> None:
                 recommendation=recommendation,
                 traces=traces,
                 redact_secrets=secrets,
+                staging=staging,
             )
             token = advisor_settings.telegram_bot_token.get_secret_value()
             async with factory() as session, session.begin():

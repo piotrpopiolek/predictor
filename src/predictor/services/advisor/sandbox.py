@@ -84,6 +84,7 @@ class SandboxSlip:
     """One coupon. Baseline slips have a single leg; the model may combine."""
 
     legs: tuple[LegSnapshot, ...]
+    payout_keep: Decimal = PAYOUT_KEEP
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,7 +344,7 @@ async def _insert_slip(
                 stake=stake,
                 combined_odd=odd,
                 proposed_combined_odd=odd,
-                payout_keep=PAYOUT_KEEP,
+                payout_keep=slip.payout_keep,
                 placed_at=placed_at,
             )
             session.add(coupon)

@@ -529,6 +529,47 @@ async def test_gemini_timeout_network_and_status_do_not_retry() -> None:
     assert rejected_models.calls == 1
 
 
+def test_p9_accepts_bets_without_coupons_and_checks_reasons() -> None:
+    raw = _raw(
+        [_row(1, "bet", probability="0.70"), _row(2, "wait")],
+        [],
+    )
+    verdict = review_model_output(
+        raw,
+        _playable(1, 2),
+        set(),
+        min_odd=MIN,
+        max_legs=2,
+        prompt_version="p9",
+    )
+    assert verdict.status == "ok"
+    assert verdict.coupons == ()
+    red = json.loads(raw)
+    red["candidates"][0]["reasons"] = ["red_card"]
+    grounded = review_model_output(
+        json.dumps(red),
+        _playable(1, 2),
+        set(),
+        min_odd=MIN,
+        max_legs=2,
+        prompt_version="p9",
+        contexts={1: {"match": {"home_reds": 0, "away_reds": 0}}},
+    )
+    assert grounded.status == "invalid_output"
+    assert grounded.detail == "reason_grounding"
+    low = json.loads(raw)
+    low["candidates"][0]["reasons"] = ["odd_too_low"]
+    blocked = review_model_output(
+        json.dumps(low),
+        _playable(1, 2),
+        set(),
+        min_odd=MIN,
+        max_legs=2,
+        prompt_version="p9",
+    )
+    assert blocked.detail == "reason_grounding"
+
+
 class _Status(Exception):
     def __init__(self, code: int) -> None:
         self.code = code

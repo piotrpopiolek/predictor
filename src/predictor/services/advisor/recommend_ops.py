@@ -10,7 +10,6 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from predictor.constants import PAYOUT_KEEP
 from predictor.models.advisor import (
     AdvisorCoupon,
     AdvisorCouponEvent,
@@ -215,7 +214,7 @@ async def place_proposed(
                     proposed_stake=stake,
                     combined_odd=odd,
                     proposed_combined_odd=odd,
-                    payout_keep=PAYOUT_KEEP,
+                    payout_keep=slip.payout_keep,
                     placed_at=None,
                     created_at=created_at,
                 )
