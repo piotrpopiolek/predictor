@@ -1016,6 +1016,7 @@ async def test_score_tick_runs_on_its_clock_during_history(valid_env: None) -> N
         del stop
         ticks.append(client.calls)
         scheduler._work_started = True
+        scheduler._sleep_seconds = lambda: 60.0  # type: ignore[method-assign]
 
     scheduler._tick = fake_tick  # type: ignore[method-assign]
     scheduler._sleep_seconds = lambda: 0.05  # type: ignore[method-assign]
@@ -1027,7 +1028,8 @@ async def test_score_tick_runs_on_its_clock_during_history(valid_env: None) -> N
     assert 0 < allowance <= lane_split(0).history_per_minute
     assert ticks
     assert ticks[0] < client.calls
-    assert client.calls == allowance
+    assert client.calls == ticks[0] + allowance
+    assert client.calls < ticks[0] + (2 * allowance)
 
 
 @pytest.mark.asyncio
@@ -1154,3 +1156,47 @@ async def test_history_minute_ignores_earlier_live_calls(valid_env: None) -> Non
         assert client.history_room() == 0
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_enrichment_runs_history_concurrency_at_once(valid_env: None) -> None:
+    from predictor.services.ingest.enrichment import EnrichmentIngest
+
+    inflight = 0
+    peak = 0
+
+    class _Client:
+        quota = None
+        history_concurrency = 4
+
+        def history_room(self) -> int:
+            return 4
+
+    ingest = EnrichmentIngest(cast(Any, _Client()), cast(Any, lambda: None))
+    claimed = 0
+
+    async def claim() -> int | None:
+        nonlocal claimed
+        if claimed >= 4:
+            return None
+        claimed += 1
+        return claimed
+
+    async def enrich(task_id: int, *, control: bool) -> bool:
+        nonlocal inflight, peak
+        del task_id, control
+        inflight += 1
+        peak = max(peak, inflight)
+        await asyncio.sleep(0.02)
+        inflight -= 1
+        return True
+
+    async def idle() -> None:
+        return None
+
+    ingest._claim_enrichment_id = claim  # type: ignore[method-assign]
+    ingest._enrich_task = enrich  # type: ignore[method-assign]
+    ingest._drain_half_stats = idle  # type: ignore[method-assign]
+    ingest._drain_injuries = idle  # type: ignore[method-assign]
+    await ingest.refresh_pending()
+    assert peak == 4

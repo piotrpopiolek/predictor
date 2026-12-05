@@ -18,7 +18,7 @@ from predictor.client.errors import (
     SpendWindowClosed,
 )
 from predictor.client.football import FootballClient
-from predictor.constants import PREMATCH_PER_TICK, URGENT_PREMATCH_PER_TICK
+from predictor.constants import URGENT_PREMATCH_PER_TICK
 from predictor.logutil import log_json
 from predictor.models.catalog import LeagueSeason
 from predictor.models.etl import EtlTask
@@ -27,6 +27,7 @@ from predictor.schemas.odds import OddsMappingItem, PrematchOddsItem
 from predictor.schemas.predictions import PredictionItem
 from predictor.services.ingest.drift import warn_model_extra
 from predictor.services.ingest.fixtures import parse_fixtures
+from predictor.services.ingest.history_batch import gather_history, history_batch_size
 from predictor.services.ingest.paging import fetch_all_pages
 from predictor.services.ingest.persist_fixtures import upsert_fixtures
 from predictor.services.ingest.persist_odds import (
@@ -68,7 +69,7 @@ class PrematchIngest:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         now_fn: Callable[[], datetime] | None = None,
-        per_tick: int = PREMATCH_PER_TICK,
+        per_tick: int | None = None,
     ) -> None:
         self._client = client
         self._session_factory = session_factory
@@ -86,16 +87,20 @@ class PrematchIngest:
         if not self._quota_left():
             return
         await self._refresh_mapping()
-        for _ in range(self._per_tick):
+        room = history_batch_size(self._client, cap=self._per_tick)
+        if room <= 0:
+            return
+
+        async def one() -> None:
             if not self._quota_left():
                 return
             if await self._one_h2h():
-                continue
+                return
             if await self._one_predictions():
-                continue
-            if await self._one_odds():
-                continue
-            break
+                return
+            await self._one_odds()
+
+        await gather_history(one() for _ in range(room))
 
     async def refresh_urgent(self) -> None:
         """Drain odds then predictions for fixtures within the kickoff horizon (P3)."""

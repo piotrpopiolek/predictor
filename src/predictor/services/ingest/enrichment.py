@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -21,7 +22,6 @@ from predictor.client.errors import (
 from predictor.client.football import FootballClient
 from predictor.constants import (
     CONTROL_REFRESH_HOURS,
-    ENRICHMENT_PER_TICK,
     HALF_STATS_FROM_SEASON,
     IRREGULAR_FIXTURE_STATUSES,
 )
@@ -35,6 +35,7 @@ from predictor.schemas.enrichment import (
     TeamStatisticsItem,
 )
 from predictor.services.ingest.drift import warn_model_extra
+from predictor.services.ingest.history_batch import gather_history, history_batch_size
 from predictor.services.ingest.paging import fetch_all_pages
 from predictor.services.ingest.persist_children import (
     persist_fixture_detail,
@@ -73,7 +74,7 @@ class EnrichmentIngest:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         now_fn: Callable[[], datetime] | None = None,
-        per_tick: int = ENRICHMENT_PER_TICK,
+        per_tick: int | None = None,
     ) -> None:
         self._client = client
         self._session_factory = session_factory
@@ -87,26 +88,49 @@ class EnrichmentIngest:
         return snapshot.remaining > 0
 
     async def refresh_finalization(self) -> None:
-        for _ in range(self._per_tick):
-            if not self._quota_left():
-                return
-            task_id = await self._claim_control_id()
-            if task_id is None:
-                return
-            if not await self._enrich_task(task_id, control=True):
-                return
+        await self._drain_claimed(
+            self._claim_control_id,
+            lambda task_id: self._enrich_task(task_id, control=True),
+        )
 
     async def refresh_pending(self) -> None:
-        for _ in range(self._per_tick):
-            if not self._quota_left():
-                return
-            task_id = await self._claim_enrichment_id()
-            if task_id is None:
-                break
-            if not await self._enrich_task(task_id, control=False):
-                break
+        await self._drain_claimed(
+            self._claim_enrichment_id,
+            lambda task_id: self._enrich_task(task_id, control=False),
+        )
         await self._drain_half_stats()
         await self._drain_injuries()
+
+    def _batch_size(self) -> int:
+        return history_batch_size(self._client, cap=self._per_tick)
+
+    async def _drain_claimed(
+        self,
+        claim: Callable[[], Awaitable[int | None]],
+        run: Callable[[int], Awaitable[bool]],
+    ) -> None:
+        room = self._batch_size()
+        if room <= 0 or not self._quota_left():
+            return
+        ids: list[int] = []
+        for _ in range(room):
+            if not self._quota_left():
+                break
+            task_id = await claim()
+            if task_id is None:
+                break
+            ids.append(task_id)
+        if not ids:
+            return
+
+        async def one(task_id: int) -> None:
+            try:
+                await run(task_id)
+            except asyncio.CancelledError:
+                await release_in_progress_task(self._session_factory, task_id)
+                raise
+
+        await gather_history(one(task_id) for task_id in ids)
 
     async def _claim_enrichment_id(self) -> int | None:
         async with self._session_factory() as session, session.begin():
@@ -258,72 +282,92 @@ class EnrichmentIngest:
         return True
 
     async def _drain_half_stats(self) -> None:
-        for _ in range(self._per_tick):
+        room = self._batch_size()
+        if room <= 0 or not self._quota_left():
+            return
+        claimed: list[tuple[int, int]] = []
+        for _ in range(room):
             if not self._quota_left():
-                return
+                break
             task_id, fixture_id = await self._claim_half_id()
             if task_id is None or fixture_id is None:
-                return
+                break
+            claimed.append((task_id, fixture_id))
+        if not claimed:
+            return
+
+        async def one(task_id: int, fixture_id: int) -> None:
             try:
-                items, current, total = await fetch_all_pages(
-                    self._client,
-                    "/fixtures/statistics",
-                    params={"fixture": fixture_id, "half": "true"},
-                )
-            except AuthBlockedError:
-                raise
-            except SpendWindowClosed:
+                await self._one_half(task_id, fixture_id)
+            except asyncio.CancelledError:
                 await release_in_progress_task(self._session_factory, task_id)
                 raise
-            except QuotaExhaustedError:
-                await self._fail(task_id, "retryable_error", "quota_exhausted")
-                return
-            except (RetryableHttpError, FootballHttpError) as exc:
-                await self._fail(task_id, "retryable_error", type(exc).__name__)
-                return
-            parsed = _parse_team_stats(items)
-            if not parsed:
-                await self._finish(
-                    task_id,
-                    "coverage_empty",
-                    params={"fixture": fixture_id, "half": "true", "count": 0},
+
+        await gather_history(
+            one(task_id, fixture_id) for task_id, fixture_id in claimed
+        )
+
+    async def _one_half(self, task_id: int, fixture_id: int) -> None:
+        try:
+            items, current, total = await fetch_all_pages(
+                self._client,
+                "/fixtures/statistics",
+                params={"fixture": fixture_id, "half": "true"},
+            )
+        except AuthBlockedError:
+            raise
+        except SpendWindowClosed:
+            await release_in_progress_task(self._session_factory, task_id)
+            raise
+        except QuotaExhaustedError:
+            await self._fail(task_id, "retryable_error", "quota_exhausted")
+            return
+        except (RetryableHttpError, FootballHttpError) as exc:
+            await self._fail(task_id, "retryable_error", type(exc).__name__)
+            return
+        parsed = _parse_team_stats(items)
+        if not parsed:
+            await self._finish(
+                task_id,
+                "coverage_empty",
+                params={"fixture": fixture_id, "half": "true", "count": 0},
+                paging_current=current,
+                paging_total=total,
+            )
+            return
+        try:
+            async with (
+                self._session_factory() as session,
+                session.begin(),
+            ):
+                task = await session.get(EtlTask, task_id)
+                if task is None:
+                    return
+                count = await upsert_team_statistics(
+                    session,
+                    fixture_id,
+                    parsed,
+                    default_period="FT",
+                    include_default=False,
+                )
+                params = dict(task.params)
+                params["count"] = count
+                await complete_task(
+                    session,
+                    task,
+                    "complete",
                     paging_current=current,
                     paging_total=total,
+                    params=params,
                 )
-                continue
-            try:
-                async with (
-                    self._session_factory() as session,
-                    session.begin(),
-                ):
-                    task = await session.get(EtlTask, task_id)
-                    if task is None:
-                        return
-                    count = await upsert_team_statistics(
-                        session,
-                        fixture_id,
-                        parsed,
-                        default_period="FT",
-                        include_default=False,
-                    )
-                    params = dict(task.params)
-                    params["count"] = count
-                    await complete_task(
-                        session,
-                        task,
-                        "complete",
-                        paging_current=current,
-                        paging_total=total,
-                        params=params,
-                    )
-            except Exception:
-                log_json(
-                    logging.ERROR,
-                    service="worker",
-                    event="half_stats_persist_failed",
-                    endpoint="/fixtures/statistics",
-                )
-                await self._fail(task_id, "retryable_error", "persist_failed")
+        except Exception:
+            log_json(
+                logging.ERROR,
+                service="worker",
+                event="half_stats_persist_failed",
+                endpoint="/fixtures/statistics",
+            )
+            await self._fail(task_id, "retryable_error", "persist_failed")
 
     async def ingest_one_scoped(self, pairs: Sequence[tuple[int, int]]) -> bool:
         if not pairs or not self._quota_left():
@@ -336,15 +380,30 @@ class EnrichmentIngest:
         return True
 
     async def _drain_injuries(self) -> None:
-        for _ in range(self._per_tick):
+        room = self._batch_size()
+        if room <= 0 or not self._quota_left():
+            return
+        claimed: list[tuple[int, int, int]] = []
+        for _ in range(room):
             if not self._quota_left():
-                return
-            claimed = await self._claim_injuries()
-            if claimed is None:
-                return
-            task_id, league_id, season = claimed
-            if not await self._process_injuries(task_id, league_id, season):
-                return
+                break
+            job = await self._claim_injuries()
+            if job is None:
+                break
+            claimed.append(job)
+        if not claimed:
+            return
+
+        async def one(task_id: int, league_id: int, season: int) -> None:
+            try:
+                await self._process_injuries(task_id, league_id, season)
+            except asyncio.CancelledError:
+                await release_in_progress_task(self._session_factory, task_id)
+                raise
+
+        await gather_history(
+            one(task_id, league_id, season) for task_id, league_id, season in claimed
+        )
 
     async def _process_injuries(
         self,

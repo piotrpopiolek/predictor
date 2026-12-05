@@ -9,6 +9,9 @@ import pytest
 from predictor.constants import SANDBOX_BANKROLL
 from predictor.services.advisor.cycle import CycleCandidate
 from predictor.services.advisor.sandbox import (
+    LegSnapshot,
+    _leg_line,
+    _MatchLabel,
     baseline_slips,
     portfolio_balance,
     reply_slips,
@@ -87,6 +90,32 @@ def test_portfolio_balance_counts_open_stakes_and_settled_results() -> None:
     )
     with pytest.raises(ValueError, match="no odd"):
         portfolio_balance(((stake, None, keep, "won"),))
+
+
+def test_leg_line_names_the_league_and_the_minute() -> None:
+    leg = LegSnapshot(
+        fixture_id=7,
+        period="regulation",
+        goals_home=0,
+        goals_away=1,
+        odd=Decimal("1.700"),
+        n=1,
+    )
+    label = _MatchLabel(teams="Mes Kerman – Saipa", league="II liga", clock="67'")
+    assert (
+        _leg_line(label, leg)
+        == "Mes Kerman – Saipa, II liga, 67', 0:1, Over 1.5 @ 1.700\n"
+        "http://127.0.0.1:8000/live/match/7"
+    )
+    blank = _MatchLabel(teams="A – B", league="", clock="")
+    assert (
+        _leg_line(blank, leg)
+        == "A – B, 0:1, Over 1.5 @ 1.700\nhttp://127.0.0.1:8000/live/match/7"
+    )
+    assert (
+        _leg_line(None, leg)
+        == "mecz 7, 0:1, Over 1.5 @ 1.700\nhttp://127.0.0.1:8000/live/match/7"
+    )
 
 
 def test_sandbox_llm_text_has_legs_and_no_secret() -> None:

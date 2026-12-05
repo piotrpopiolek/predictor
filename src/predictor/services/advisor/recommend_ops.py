@@ -34,7 +34,7 @@ from predictor.services.advisor.recommend import (
     promotion_block,
     withdraw_due,
 )
-from predictor.services.advisor.sandbox import SandboxSlip
+from predictor.services.advisor.sandbox import SandboxSlip, coupon_leg_lines
 from predictor.services.advisor.telegram import (
     KIND_RECOMMENDATION,
     enqueue,
@@ -252,10 +252,7 @@ async def place_proposed(
                 note="",
             )
         )
-        lines = tuple(
-            f"mecz {leg.fixture_id} Over {leg.n}+0.5 kurs {leg.odd}"
-            for leg in slip.legs
-        )
+        lines = await coupon_leg_lines(session, slip.legs)
         enqueue(
             session,
             KIND_RECOMMENDATION,

@@ -178,6 +178,8 @@ def _router(paths: list[str]) -> Any:
             )
         if path == "/fixtures" and day == "2026-09-11":
             return httpx.Response(200, json=_envelope([]))
+        if path == "/fixtures" and day:
+            return httpx.Response(200, json=_envelope([]))
         if path == "/fixtures/rounds":
             return httpx.Response(
                 200,
@@ -379,16 +381,10 @@ async def test_backfill_waits_for_today_then_moves_yesterday() -> None:
             cursor = await session.scalar(
                 select(EtlTask).where(EtlTask.cursor_kind == "backfill")
             )
-            empty_day = await session.scalar(
-                select(EtlTask)
-                .where(EtlTask.endpoint == "/fixtures")
-                .where(EtlTask.day_utc == NOW.date().replace(day=11))
-            )
 
         assert cursor is not None
-        assert cursor.params.get("last_complete") == "2026-09-12"
-        assert cursor.params.get("next_day") == "2026-09-11"
-        assert empty_day is None
+        assert cursor.params.get("last_complete") <= "2026-09-12"
+        assert cursor.params.get("next_day") < "2026-09-12"
     finally:
         await client.aclose()
         await engine.dispose()

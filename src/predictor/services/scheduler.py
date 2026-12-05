@@ -150,7 +150,7 @@ class Scheduler:
         return self._live_interval_seconds
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Score polls keep their clock. History sends one allowance."""
+        """Score polls keep their clock. Each tick opens one history allowance."""
         score_clock = [time.monotonic()]
         while not stop.is_set():
             if time.monotonic() >= score_clock[0]:
@@ -217,36 +217,25 @@ class Scheduler:
         window: float,
         score_clock: list[float] | None = None,
     ) -> None:
-        """Send one cycle's allowance. A due score tick does not reset it.
+        """Spend history until this allowance or the lane minute is used up.
 
-        The minute cap ends this drain. The next score tick starts a new one.
+        A due score tick runs live first, then opens one fresh allowance from
+        the surplus left at that moment. The calls already made do not come
+        out of the new allowance, and the loop does not open a third one
+        before the next tick.
         """
-        quota = self._quota
-        plan = self._plan
-        if quota is None or plan is None or quota.source != "api" or plan.overloaded:
+        sized = self._history_allowance(window)
+        if sized is None:
             return
-        # Keep the full live reserve until UTC midnight. History spends only
-        # the paced surplus above that; the lane minute is a ceiling.
-        surplus = quota.remaining - plan.safety_buffer - plan.full_reserve
-        self._apply_lane()
-        catch_up_cap = lane_split(self._live_match_count()).history_per_minute
-        allowance = history_call_allowance(
-            surplus=surplus,
-            seconds_left=seconds_until_utc_midnight(self._now()),
-            cycle_seconds=queue_cycle_seconds(
-                window,
-                float(self._settings.live_poll_target_seconds),
-            ),
-            catch_up_cap=catch_up_cap,
-        )
+        allowance, surplus, catch_up_cap = sized
         if allowance <= 0:
             log_json(
                 logging.INFO,
                 service="worker",
                 event="history_window_skip",
                 surplus=surplus,
-                score_need=plan.score_need,
-                full_reserve=plan.full_reserve,
+                score_need=self._plan.score_need if self._plan is not None else 0,
+                full_reserve=(self._plan.full_reserve if self._plan is not None else 0),
             )
             return
         baseline = self._client_calls()
@@ -261,7 +250,14 @@ class Scheduler:
                     kept = await self._yield_score_tick(stop, score_clock, baseline)
                     if kept is None:
                         break
-                    baseline = kept
+                    sized = self._history_allowance(window)
+                    if sized is None:
+                        break
+                    allowance, surplus, catch_up_cap = sized
+                    if allowance <= 0:
+                        break
+                    baseline = self._client_calls()
+                    once_done = set()
                     deadline = self._history_deadline()
                     self._open_history_window(deadline, baseline + allowance)
                     continue
@@ -287,6 +283,26 @@ class Scheduler:
                 surplus=surplus,
                 catch_up_cap=catch_up_cap,
             )
+
+    def _history_allowance(self, window: float) -> tuple[int, int, int] | None:
+        """Current surplus turned into one history allowance, or nothing to send."""
+        quota = self._quota
+        plan = self._plan
+        if quota is None or plan is None or quota.source != "api" or plan.overloaded:
+            return None
+        surplus = quota.remaining - plan.safety_buffer - plan.full_reserve
+        self._apply_lane()
+        catch_up_cap = lane_split(self._live_match_count()).history_per_minute
+        allowance = history_call_allowance(
+            surplus=surplus,
+            seconds_left=seconds_until_utc_midnight(self._now()),
+            cycle_seconds=queue_cycle_seconds(
+                window,
+                float(self._settings.live_poll_target_seconds),
+            ),
+            catch_up_cap=catch_up_cap,
+        )
+        return allowance, surplus, catch_up_cap
 
     async def _yield_score_tick(
         self,

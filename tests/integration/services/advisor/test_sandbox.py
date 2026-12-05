@@ -738,13 +738,21 @@ async def test_sandbox_llm_coupon_enqueues_telegram_and_baseline_does_not(
             assert home is not None and away is not None
             home.name = "Mes Kerman"
             away.name = "Saipa"
+            league = await session.get(League, llm.league)
+            assert league is not None
+            league.name = "Gulf Pro League"
             session.add(Team(id=9_889_007, name="Legia"))
             session.add(Team(id=9_889_006, name="Raków"))
             await session.flush()
+            first = await session.get(Fixture, 9_889_004)
             second = await session.get(Fixture, 9_889_005)
-            assert second is not None
+            assert first is not None and second is not None
+            first.status_short = "2H"
+            first.elapsed_minutes = 67
             second.home_team_id = 9_889_007
             second.away_team_id = 9_889_006
+            second.status_short = "2H"
+            second.elapsed_minutes = 81
         async with factory() as session, session.begin():
             placed = await place_sandbox_coupons(
                 session,
@@ -821,8 +829,16 @@ async def test_sandbox_llm_coupon_enqueues_telegram_and_baseline_does_not(
             text = str(notices[0].payload["text"])
             assert f"Sandbox-llm gra kupon {placed.coupon_ids[0]}" in text
             assert name not in text  # body still says Sandbox-llm, not the DB name
-            assert "Mes Kerman – Saipa, 0:1, Over 1.5 @ 1.700" in text
-            assert "Legia – Raków, 1:2, Over 3.5 @ 1.550" in text
+            assert (
+                "Mes Kerman – Saipa, Gulf Pro League, 67', "
+                "0:1, Over 1.5 @ 1.700\n"
+                "http://127.0.0.1:8000/live/match/9889004"
+            ) in text
+            assert (
+                "Legia – Raków, Gulf Pro League, 81', "
+                "1:2, Over 3.5 @ 1.550\n"
+                "http://127.0.0.1:8000/live/match/9889005"
+            ) in text
             assert "Kurs łączny 2.635" in text
             assert f"Stawka {stake_after_wins(0)}" in text
             empty = await deliver_pending(

@@ -43,6 +43,7 @@ from predictor.schemas.global_entities import (
     VenueFull,
 )
 from predictor.services.ingest.drift import warn_model_extra
+from predictor.services.ingest.history_batch import gather_history
 from predictor.services.ingest.paging import fetch_all_pages
 from predictor.services.ingest.persist_people import (
     persist_coaches,
@@ -160,18 +161,7 @@ class GlobalIngest:
                 await release_in_progress_task(self._session_factory, task_id)
                 raise
 
-        results = await asyncio.gather(
-            *(run(task_id) for task_id in task_ids),
-            return_exceptions=True,
-        )
-        auth = next((exc for exc in results if isinstance(exc, AuthBlockedError)), None)
-        if auth is not None:
-            raise auth
-        closed = next(
-            (exc for exc in results if isinstance(exc, SpendWindowClosed)), None
-        )
-        if closed is not None:
-            raise closed
+        await gather_history(run(task_id) for task_id in task_ids)
 
     async def _requeue_stale(self) -> None:
         async with self._session_factory() as session, session.begin():

@@ -34,6 +34,7 @@ from predictor.models.fixtures import Fixture
 from predictor.schemas.fixtures import FixtureItem
 from predictor.services.completeness import day_is_complete
 from predictor.services.ingest.drift import warn_model_extra
+from predictor.services.ingest.history_batch import gather_history, history_batch_size
 from predictor.services.ingest.paging import fetch_all_pages
 from predictor.services.ingest.persist_fixtures import (
     upsert_fixtures,
@@ -148,24 +149,45 @@ class FixtureIngest:
                 max_age_seconds=HISTORICAL_BACKLOG_MAX_AGE_SECONDS,
             )
             return
+        room = history_batch_size(self._client)
+        if room <= 0:
+            return
         day = await self._peek_backfill_day()
         if day >= self._today():
             day = self._today() - timedelta(days=1)
-        ok = await self._ingest_day(day, role="backfill")
-        if not ok:
+        days: list[date] = []
+        for _ in range(room):
+            if day >= self._today():
+                break
+            days.append(day)
+            day -= timedelta(days=1)
+        if not days:
             return
-        if await self._day_complete(day):
-            await self._advance_backfill(day)
+        results = await gather_history(
+            self._ingest_day(item, role="backfill") for item in days
+        )
+        for item, result in zip(days, results, strict=True):
+            if result is not True:
+                break
+            if not await self._day_complete(item):
+                break
+            await self._advance_backfill(item)
 
     async def _refresh_stale_fixture_days(self) -> None:
         """Re-pull /fixtures?date= for days stuck on past NS/TBD or abandoned live."""
+        room = history_batch_size(self._client)
+        if room <= 0:
+            return
         async with self._session_factory() as session:
             days = await stale_fixture_days(
                 session,
                 self._now(),
-                limit=STALE_FIXTURE_DAY_REFRESH_PER_TICK,
+                limit=min(STALE_FIXTURE_DAY_REFRESH_PER_TICK, room),
             )
-        for day in days:
+        if not days:
+            return
+
+        async def one(day: date) -> None:
             if not self._quota_left():
                 return
             ok = await self._ingest_day(day, role="repair")
@@ -183,6 +205,8 @@ class FixtureIngest:
                     day=day.isoformat(),
                     closed=closed,
                 )
+
+        await gather_history(one(day) for day in days)
 
     async def _day_complete(self, day: date) -> bool:
         async with self._session_factory() as session, session.begin():

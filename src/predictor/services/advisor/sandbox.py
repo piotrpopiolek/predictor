@@ -30,6 +30,7 @@ from predictor.models.advisor import (
     AdvisorStrategy,
     AdvisorStrategyVersion,
 )
+from predictor.models.catalog import League
 from predictor.models.fixtures import Fixture, Team
 from predictor.services.advisor.domain import Settlement, combined_odd, settled_pnl
 from predictor.services.advisor.telegram import (
@@ -37,10 +38,13 @@ from predictor.services.advisor.telegram import (
     enqueue,
     sandbox_llm_text,
 )
+from predictor.services.live_board.domain import clock_label
 
 _MONEY = Decimal("0.01")
 _ACTIVE = frozenset({"sandbox", "promoted"})
 _OPEN_LEG = "uq_advisor_legs_open_sandbox"
+# Telegram linkifies only absolute URLs. This is the status UI from compose.
+_STATUS_ORIGIN = "http://127.0.0.1:8000"
 
 
 class CouponLeg(Protocol):
@@ -385,8 +389,7 @@ async def _ask_play(
 ) -> bool:
     from predictor.services.advisor.play import open_play_claim
 
-    labels = await _fixture_labels(session, tuple(leg.fixture_id for leg in slip.legs))
-    lines = tuple(_leg_line(labels.get(leg.fixture_id), leg) for leg in slip.legs)
+    lines = await coupon_leg_lines(session, slip.legs)
     odd = combined_odd(tuple(leg.odd for leg in slip.legs))
     return await open_play_claim(
         session,
@@ -407,8 +410,7 @@ async def _enqueue_sandbox_llm(
     coupon_id: int,
     stake: Decimal,
 ) -> None:
-    labels = await _fixture_labels(session, tuple(leg.fixture_id for leg in slip.legs))
-    lines = tuple(_leg_line(labels.get(leg.fixture_id), leg) for leg in slip.legs)
+    lines = await coupon_leg_lines(session, slip.legs)
     odd = combined_odd(tuple(leg.odd for leg in slip.legs))
     enqueue(
         session,
@@ -422,27 +424,65 @@ async def _enqueue_sandbox_llm(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MatchLabel:
+    teams: str
+    league: str
+    clock: str
+
+
+async def coupon_leg_lines(
+    session: AsyncSession, legs: Sequence[LegSnapshot]
+) -> tuple[str, ...]:
+    """One telegram line per leg: teams, league, minute, score, price."""
+    labels = await _fixture_labels(session, tuple(leg.fixture_id for leg in legs))
+    return tuple(_leg_line(labels.get(leg.fixture_id), leg) for leg in legs)
+
+
 async def _fixture_labels(
     session: AsyncSession, fixture_ids: Sequence[int]
-) -> dict[int, str]:
+) -> dict[int, _MatchLabel]:
     if not fixture_ids:
         return {}
     home = aliased(Team)
     away = aliased(Team)
     rows = (
         await session.execute(
-            select(Fixture.id, home.name, away.name)
+            select(
+                Fixture.id,
+                home.name,
+                away.name,
+                League.name,
+                Fixture.status_short,
+                Fixture.elapsed_minutes,
+                Fixture.extra_minutes,
+            )
             .join(home, home.id == Fixture.home_team_id)
             .join(away, away.id == Fixture.away_team_id)
+            .join(League, League.id == Fixture.league_id)
             .where(Fixture.id.in_(fixture_ids))
         )
     ).all()
-    return {
-        int(fixture_id): f"{home_name} – {away_name}"
-        for fixture_id, home_name, away_name in rows
-    }
+    labels: dict[int, _MatchLabel] = {}
+    for fixture_id, home_name, away_name, league, status, elapsed, extra in rows:
+        labels[int(fixture_id)] = _MatchLabel(
+            teams=f"{home_name} – {away_name}",
+            league=(league or "").strip(),
+            clock=clock_label(status or "", elapsed, extra),
+        )
+    return labels
 
 
-def _leg_line(label: str | None, leg: LegSnapshot) -> str:
-    match = label if label else f"mecz {leg.fixture_id}"
-    return f"{match}, {leg.goals_home}:{leg.goals_away}, " f"Over {leg.n}.5 @ {leg.odd}"
+def _leg_line(label: _MatchLabel | None, leg: LegSnapshot) -> str:
+    score = f"{leg.goals_home}:{leg.goals_away}"
+    price = f"Over {leg.n}.5 @ {leg.odd}"
+    link = f"{_STATUS_ORIGIN}/live/match/{leg.fixture_id}"
+    if label is None:
+        return f"mecz {leg.fixture_id}, {score}, {price}\n{link}"
+    parts = [label.teams]
+    if label.league:
+        parts.append(label.league)
+    if label.clock:
+        parts.append(label.clock)
+    parts.extend((score, price))
+    return ", ".join(parts) + f"\n{link}"
