@@ -270,6 +270,18 @@ def brier_score(calls: Sequence[ModelCall], *, market: bool) -> Decimal | None:
     return _q(total / Decimal(len(chosen)))
 
 
+def decision_counts(calls: Sequence[ModelCall]) -> dict[str, int]:
+    """How many scored calls landed on each label."""
+    counts = {"bet": 0, "wait": 0, "reject": 0, "invalid": 0}
+    for call in calls:
+        if not call.validation_ok:
+            counts["invalid"] += 1
+            continue
+        if call.decision in counts:
+            counts[call.decision] += 1
+    return counts
+
+
 def discrimination_spread(calls: Sequence[ModelCall]) -> Decimal | None:
     """Raw EV of bets minus raw EV of rejects, using the actual result."""
     bet = _raw_ev(calls, "bet")

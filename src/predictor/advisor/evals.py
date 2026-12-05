@@ -40,6 +40,7 @@ from predictor.services.advisor.evals import (
     ModelCall,
     brier_score,
     calibration_bias,
+    decision_counts,
     describe_golden_misses,
     describe_pair_misses,
     describe_stability_misses,
@@ -156,14 +157,26 @@ async def _replay(
     grouped: dict[str, list[ModelCall]] = {}
     for spec, call in zip(rows, calls, strict=True):
         grouped.setdefault(str(spec["strategy"]), []).append(call)
-    for group in grouped.values():
-        immediate = simulate_portfolio((group,), drop_delayed=False).yield_net
-        delayed = simulate_portfolio((group,), drop_delayed=True).yield_net
-        if immediate is None or delayed is None:
+    counts = decision_counts(calls)
+    print(
+        "decisions:"
+        f" bet={counts['bet']} wait={counts['wait']}"
+        f" reject={counts['reject']} invalid={counts['invalid']}"
+    )
+    for label in ("a", "b", "c"):
+        group = grouped.get(label, [])
+        immediate = simulate_portfolio((group,), drop_delayed=False)
+        delayed = simulate_portfolio((group,), drop_delayed=True)
+        print(
+            f"pool {label}: bets={sum(item.decision == 'bet' for item in group)}"
+            f" coupons={immediate.coupons} yield={_text(immediate.yield_net)}"
+            f" delayed={_text(delayed.yield_net)}"
+        )
+        if immediate.yield_net is None or delayed.yield_net is None:
             continue
-        best_immediate = immediate
-        best_delayed = delayed
-        if immediate > 0 and delayed > 0:
+        best_immediate = immediate.yield_net
+        best_delayed = delayed.yield_net
+        if best_immediate > 0 and best_delayed > 0:
             break
     return EvalMetrics(
         validation_failures=sum(1 for item in calls if not item.validation_ok),
@@ -329,6 +342,7 @@ async def _load_replay() -> list[dict[str, Any]]:
             chosen = [row for _label, row in picked]
             reds, late = await _events(session, chosen)
             shots = await _shots_1h(session, [int(row.fixture_id) for row in chosen])
+            unders = await _unders(session, chosen)
     finally:
         await engine.dispose()
     buckets: dict[str, list[dict[str, Any]]] = {"a": [], "b": [], "c": []}
@@ -346,6 +360,7 @@ async def _load_replay() -> list[dict[str, Any]]:
                 "goals_home": home,
                 "goals_away": away,
                 "odd": str(row.odd),
+                "under_odd": _under_text(unders, row),
                 "shots_1h": shots.get(int(row.fixture_id)),
                 "stats_available": int(row.fixture_id) in shots,
                 "home_reds": red[0],
@@ -527,6 +542,45 @@ async def _shots_1h(
         except ValueError:
             continue
     return found
+
+
+def _text(value: Decimal | None) -> str:
+    return "n/a" if value is None else str(value)
+
+
+def _under_text(
+    unders: Mapping[tuple[int, str, datetime], Decimal], row: Any
+) -> str | None:
+    odd = unders.get((int(row.fixture_id), str(row.handicap), row.captured_at))
+    return None if odd is None else str(odd)
+
+
+async def _unders(
+    session: AsyncSession, rows: Sequence[Any]
+) -> dict[tuple[int, str, datetime], Decimal]:
+    """Under N+0.5 at the same snapshot as the chosen Over quote."""
+    if not rows:
+        return {}
+    found = await session.execute(
+        select(
+            FixtureOddsLive.fixture_id,
+            FixtureOddsLive.handicap,
+            FixtureOddsLive.captured_at,
+            FixtureOddsLive.odd,
+        )
+        .join(OddsLiveBet, OddsLiveBet.id == FixtureOddsLive.bet_id)
+        .where(FixtureOddsLive.fixture_id.in_([int(row.fixture_id) for row in rows]))
+        .where(FixtureOddsLive.captured_at.in_({row.captured_at for row in rows}))
+        .where(func.lower(OddsLiveBet.name) == REGULATION_OVER_UNDER)
+        .where(func.lower(FixtureOddsLive.value_label) == "under")
+    )
+    wanted = {(int(row.fixture_id), str(row.handicap), row.captured_at) for row in rows}
+    priced: dict[tuple[int, str, datetime], Decimal] = {}
+    for fixture_id, handicap, captured_at, odd in found.all():
+        key = (int(fixture_id), str(handicap), captured_at)
+        if key in wanted:
+            priced[key] = Decimal(str(odd))
+    return priced
 
 
 def _render(metrics: EvalMetrics) -> str:

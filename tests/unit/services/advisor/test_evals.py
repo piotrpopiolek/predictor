@@ -15,6 +15,7 @@ from predictor.services.advisor.evals import (
     ModelCall,
     brier_score,
     calibration_bias,
+    decision_counts,
     describe_golden_misses,
     describe_pair_misses,
     describe_stability_misses,
@@ -385,6 +386,18 @@ def test_case_prices_match_the_no_vig_probability_the_prompt_shows() -> None:
         ).fair_probability()
         assert fair is not None
         assert fair > 0
+
+
+def test_decision_counts_split_labels_and_invalid_calls() -> None:
+    counts = decision_counts(
+        (
+            _call(1, decision="bet"),
+            _call(2, decision="wait"),
+            _call(3, decision="reject"),
+            _call(4, decision="bet", validation_ok=False),
+        )
+    )
+    assert counts == {"bet": 1, "wait": 1, "reject": 1, "invalid": 1}
 
 
 def test_replay_pick_keeps_the_matching_line_and_caps_each_pool() -> None:
