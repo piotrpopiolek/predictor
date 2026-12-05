@@ -54,11 +54,11 @@ def review_model_output(
     except InvalidDecision as exc:
         return _invalid(exc.code)
     if prompt_version == _PROMPT_V9:
-        detail = _semantics_v9(parsed, playable, contexts or {})
-        if detail is None:
-            return Verdict("ok", "", parsed, ())
-        status = "invalid_output" if detail == "reason_grounding" else detail
-        return Verdict(status, detail, parsed, ())
+        detail = _semantics_v9(parsed, playable)
+        if detail is not None:
+            return Verdict(detail, detail, parsed, ())
+        grounded = _ground_decision(parsed, contexts or {})
+        return Verdict("ok", "", grounded, ())
     detail = _semantics(parsed, playable, open_fixture_ids, min_odd, max_legs)
     if detail is not None:
         # The JSON matches the schema. The status is the rule that failed.
@@ -136,7 +136,6 @@ def _semantics(
 def _semantics_v9(
     parsed: LlmDecision,
     playable: Sequence[PricedCandidate],
-    contexts: Mapping[int, Mapping[str, Any]],
 ) -> str | None:
     """p9 scores matches. Coupons are assembled after this check."""
     priced = {item.fixture_id for item in playable}
@@ -145,32 +144,66 @@ def _semantics_v9(
         if candidate.fixture_id in seen:
             return "duplicate_candidate"
         seen.add(candidate.fixture_id)
-        if not _reasons_fit(candidate, contexts.get(candidate.fixture_id)):
-            return "reason_grounding"
     if seen != priced:
         return "candidate_set"
     return None
 
 
-def _reasons_fit(
+def _ground_decision(
+    parsed: LlmDecision, contexts: Mapping[int, Mapping[str, Any]]
+) -> LlmDecision:
+    """Drop reason codes the match input does not support. The cycle stays ok."""
+    return parsed.model_copy(
+        update={
+            "candidates": [
+                _ground_candidate(item, contexts.get(item.fixture_id))
+                for item in parsed.candidates
+            ]
+        }
+    )
+
+
+def _ground_candidate(
     candidate: CandidateDecision, context: Mapping[str, Any] | None
-) -> bool:
-    reasons = {reason.value for reason in candidate.reasons}
-    if candidate.decision == "bet" and ReasonCode.ODD_TOO_LOW.value in reasons:
-        return False
+) -> CandidateDecision:
+    decision = candidate.decision
+    kept: list[ReasonCode] = []
+    for reason in candidate.reasons:
+        if reason is ReasonCode.ODD_TOO_LOW and decision == "bet":
+            decision = "wait"
+            kept.append(reason)
+            continue
+        if _reason_allowed(reason, context):
+            kept.append(reason)
+    if decision == "bet" and not kept:
+        decision = "wait"
+    if not kept:
+        return CandidateDecision.model_construct(
+            fixture_id=candidate.fixture_id,
+            decision=decision,
+            estimated_probability=candidate.estimated_probability,
+            confidence=candidate.confidence,
+            reasons=[],
+            rationale=candidate.rationale,
+        )
+    if decision == candidate.decision and kept == list(candidate.reasons):
+        return candidate
+    return candidate.model_copy(update={"decision": decision, "reasons": kept})
+
+
+def _reason_allowed(reason: ReasonCode, context: Mapping[str, Any] | None) -> bool:
     if context is None:
         return True
-    tempo = {ReasonCode.HIGH_SHOT_VOLUME.value, ReasonCode.LOW_TEMPO.value}
-    if reasons & tempo and not _stats_present(context):
-        return False
-    if ReasonCode.RED_CARD.value in reasons and _reds(context) <= 0:
-        return False
+    if reason in {ReasonCode.HIGH_SHOT_VOLUME, ReasonCode.LOW_TEMPO}:
+        return _stats_present(context)
+    if reason is ReasonCode.RED_CARD:
+        return _reds(context) > 0
     odd = _favorite_odd(context)
-    short = ReasonCode.SHORT_FAVORITE.value in reasons
-    weak = ReasonCode.WEAK_FAVORITE.value in reasons
-    if short and (odd is None or odd >= LLM_SHORT_FAVORITE_ODD):
-        return False
-    return not (weak and (odd is None or odd < LLM_WEAK_FAVORITE_ODD))
+    if reason is ReasonCode.SHORT_FAVORITE:
+        return odd is not None and odd < LLM_SHORT_FAVORITE_ODD
+    if reason is ReasonCode.WEAK_FAVORITE:
+        return odd is not None and odd >= LLM_WEAK_FAVORITE_ODD
+    return True
 
 
 def _stats_present(context: Mapping[str, Any]) -> bool:

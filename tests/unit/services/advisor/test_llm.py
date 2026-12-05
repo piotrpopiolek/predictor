@@ -545,7 +545,7 @@ def test_p9_accepts_bets_without_coupons_and_checks_reasons() -> None:
     assert verdict.status == "ok"
     assert verdict.coupons == ()
     red = json.loads(raw)
-    red["candidates"][0]["reasons"] = ["red_card"]
+    red["candidates"][0]["reasons"] = ["favorite_pressure", "red_card"]
     grounded = review_model_output(
         json.dumps(red),
         _playable(1, 2),
@@ -555,11 +555,30 @@ def test_p9_accepts_bets_without_coupons_and_checks_reasons() -> None:
         prompt_version="p9",
         contexts={1: {"match": {"home_reds": 0, "away_reds": 0}}},
     )
-    assert grounded.status == "invalid_output"
-    assert grounded.detail == "reason_grounding"
+    assert grounded.status == "ok"
+    assert grounded.decision is not None
+    assert grounded.decision.candidates[0].decision == "bet"
+    assert [item.value for item in grounded.decision.candidates[0].reasons] == [
+        "favorite_pressure"
+    ]
+    only_red = json.loads(raw)
+    only_red["candidates"][0]["reasons"] = ["red_card"]
+    stripped = review_model_output(
+        json.dumps(only_red),
+        _playable(1, 2),
+        set(),
+        min_odd=MIN,
+        max_legs=2,
+        prompt_version="p9",
+        contexts={1: {"match": {"home_reds": 0, "away_reds": 0}}},
+    )
+    assert stripped.status == "ok"
+    assert stripped.decision is not None
+    assert stripped.decision.candidates[0].decision == "wait"
+    assert stripped.decision.candidates[0].reasons == []
     low = json.loads(raw)
     low["candidates"][0]["reasons"] = ["odd_too_low"]
-    blocked = review_model_output(
+    waited = review_model_output(
         json.dumps(low),
         _playable(1, 2),
         set(),
@@ -567,7 +586,12 @@ def test_p9_accepts_bets_without_coupons_and_checks_reasons() -> None:
         max_legs=2,
         prompt_version="p9",
     )
-    assert blocked.detail == "reason_grounding"
+    assert waited.status == "ok"
+    assert waited.decision is not None
+    assert waited.decision.candidates[0].decision == "wait"
+    assert [item.value for item in waited.decision.candidates[0].reasons] == [
+        "odd_too_low"
+    ]
 
 
 class _Status(Exception):
