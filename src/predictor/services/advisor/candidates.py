@@ -1,4 +1,8 @@
-"""Turn a board candidate into a playable Over N+0.5 leg. No I/O."""
+"""Price an Over N+0.5 leg and select pool A/B/C candidates. No I/O.
+
+The board leg uses the Over price alone. A pool also needs the Under from
+that same snapshot, so the book is not mixed across two quote times.
+"""
 
 from __future__ import annotations
 
@@ -339,7 +343,8 @@ def quote_for_period(
 
     The odds row must carry the same scoreboard as the candidate. Live
     snapshots stamp total goals; a pre-goal Over line must not price a
-    post-goal board.
+    post-goal board. Under is attached only when it shares the Over
+    snapshot time.
     """
     market = over_under_market(period)
     if market is None:
@@ -355,7 +360,7 @@ def quote_for_period(
     if board is None:
         return None
     over = None
-    under = None
+    under_at: dict[datetime, OverUnderRow] = {}
     for row in rows:
         if row.market != market:
             continue
@@ -363,15 +368,16 @@ def quote_for_period(
             continue
         if over_line_matches(row.label, row.handicap, n):
             over = row
-        elif under_line_matches(row.label, row.handicap, n):
-            under = row
+        elif under_line_matches(row.label, row.handicap, n) and row.captured_at:
+            under_at[row.captured_at] = row
     if over is None:
         return None
+    paired = under_at.get(over.captured_at) if over.captured_at else None
     return LineQuote(
         odd=over.odd,
         tradable=over.tradable,
         captured_at=over.captured_at,
-        under_odd=None if under is None else under.odd,
+        under_odd=None if paired is None else paired.odd,
     )
 
 

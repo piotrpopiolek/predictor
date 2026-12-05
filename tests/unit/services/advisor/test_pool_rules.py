@@ -208,6 +208,12 @@ def test_legacy_board_rule_ignores_pool_hygiene() -> None:
     assert selected[0].stats_available is False
 
 
+def test_older_under_is_not_paired_with_a_fresh_over() -> None:
+    fresh = _book(age=20)
+    stale = _under(age=180)
+    assert _select(_live(), _facts(), (fresh, stale)) == ()
+
+
 def test_quote_book_and_recent_move() -> None:
     quote = LineQuote(
         odd=Decimal("1.50"),
