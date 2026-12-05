@@ -1,10 +1,10 @@
 {
   "uid": "predictor-llm-advisor",
   "title": "LLM and advisor",
-  "description": "Advisor ledger in Postgres. Daily cost panels use the 10 PLN budget and 7 PLN sandbox cap from budget.py and ignore the time picker. Charts follow the dashboard range. Queries omit prompt text, model input, and raw output.",
+  "description": "Advisor ledger in Postgres. Daily cost panels use the 10 PLN budget and 7 PLN sandbox cap from budget.py and ignore the time picker. Charts follow the dashboard range. Strategy, solo/AKO and payout_keep panels follow the same coupon rules as /advisor/report. Queries omit prompt text, model input, and raw output.",
   "timezone": "utc",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "tags": ["predictor", "advisor", "llm"],
   "time": {"from": "now-24h", "to": "now"},
@@ -377,10 +377,111 @@
       ]
     },
     {
+      "id": 105,
+      "type": "row",
+      "title": "By strategy",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 23},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 22,
+      "type": "table",
+      "title": "Cycles by strategy",
+      "description": "One row per strategy, model, prompt and mode inside the dashboard range.",
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 24},
+      "datasource": {"type": "postgres", "uid": "postgres"},
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "koszt"},
+            "properties": [
+              {"id": "unit", "value": "currencyPLN"},
+              {"id": "decimals", "value": 4}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "strategia", "desc": false}]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT s.name AS strategia, c.model, c.prompt_version, c.mode, count(*) AS cykle, coalesce(sum(c.cost_pln), 0) AS koszt, coalesce(sum(c.input_tokens + c.output_tokens + c.thoughts_tokens), 0) AS tokeny, count(*) FILTER (WHERE c.validation_status <> 'ok') AS bledy FROM advisor_cycles c JOIN advisor_strategy_versions v ON v.id = c.strategy_version_id JOIN advisor_strategies s ON s.id = v.strategy_id WHERE $__timeFilter(c.started_at) GROUP BY s.name, c.model, c.prompt_version, c.mode ORDER BY s.name, c.prompt_version, c.mode"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Cost by strategy",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 32},
+      "datasource": {"type": "postgres", "uid": "postgres"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyPLN",
+          "decimals": 4,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          }
+        }
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom"},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawSql": "SELECT $__timeGroupAlias(c.started_at,$__interval), s.name AS metric, sum(c.cost_pln)::float8 AS value FROM advisor_cycles c JOIN advisor_strategy_versions v ON v.id = c.strategy_version_id JOIN advisor_strategies s ON s.id = v.strategy_id WHERE $__timeFilter(c.started_at) GROUP BY 1, s.name ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Bets by strategy",
+      "description": "Decisions whose label is bet.",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 32},
+      "datasource": {"type": "postgres", "uid": "postgres"},
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "spanNulls": false,
+            "stacking": {"mode": "normal", "group": "A"}
+          }
+        }
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom"},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawSql": "SELECT $__timeGroupAlias(d.created_at,$__interval), s.name AS metric, count(*)::float8 AS value FROM advisor_decisions d JOIN advisor_strategies s ON s.id = d.strategy_id WHERE $__timeFilter(d.created_at) AND d.decision = 'bet' GROUP BY 1, s.name ORDER BY 1"
+        }
+      ]
+    },
+    {
       "id": 102,
       "type": "row",
       "title": "Decisions",
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 23},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 40},
       "collapsed": false,
       "panels": []
     },
@@ -388,7 +489,7 @@
       "id": 12,
       "type": "piechart",
       "title": "Decisions",
-      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 24},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 41},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {
@@ -415,7 +516,7 @@
       "id": 13,
       "type": "table",
       "title": "Reason codes",
-      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 24},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 41},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {
@@ -434,7 +535,7 @@
       "id": 14,
       "type": "table",
       "title": "Candidate rules",
-      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 24},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 41},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {
@@ -450,10 +551,29 @@
       ]
     },
     {
+      "id": 25,
+      "type": "table",
+      "title": "Decisions by strategy",
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 49},
+      "datasource": {"type": "postgres", "uid": "postgres"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "strategia", "desc": false}]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT s.name AS strategia, count(*) FILTER (WHERE d.decision = 'bet') AS bet, count(*) FILTER (WHERE d.decision = 'wait') AS wait, count(*) FILTER (WHERE d.decision = 'reject') AS reject, count(*) FILTER (WHERE d.decision = 'wait_timeout') AS wait_timeout FROM advisor_decisions d JOIN advisor_strategies s ON s.id = d.strategy_id WHERE $__timeFilter(d.created_at) GROUP BY s.name ORDER BY s.name"
+        }
+      ]
+    },
+    {
       "id": 103,
       "type": "row",
       "title": "Coupons and strategies",
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 32},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 57},
       "collapsed": false,
       "panels": []
     },
@@ -461,7 +581,8 @@
       "id": 15,
       "type": "table",
       "title": "Coupons by status",
-      "gridPos": {"h": 10, "w": 8, "x": 0, "y": 33},
+      "description": "Counts inside the dashboard range, split by strategy and sandbox or recommendation mode.",
+      "gridPos": {"h": 10, "w": 8, "x": 0, "y": 58},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {
@@ -472,7 +593,7 @@
         {
           "refId": "A",
           "format": "table",
-          "rawSql": "SELECT mode, status, count(*) AS liczba FROM advisor_coupons WHERE $__timeFilter(created_at) GROUP BY mode, status ORDER BY mode, status"
+          "rawSql": "SELECT s.name AS strategia, c.mode, c.status, count(*) AS liczba FROM advisor_coupons c JOIN advisor_strategy_versions v ON v.id = c.strategy_version_id JOIN advisor_strategies s ON s.id = v.strategy_id WHERE $__timeFilter(c.created_at) GROUP BY s.name, c.mode, c.status ORDER BY s.name, c.mode, c.status"
         }
       ]
     },
@@ -480,8 +601,8 @@
       "id": 16,
       "type": "table",
       "title": "Net yield",
-      "description": "Won and lost coupons only; void stays out of the ratio. Profit is stake * combined_odd * payout_keep - stake, or -stake, matching settled_pnl. Shared-match comparison stays on /advisor/report.",
-      "gridPos": {"h": 10, "w": 16, "x": 8, "y": 33},
+      "description": "Won and lost coupons only, split by strategy and mode. Void stays out of the ratio. Profit is stake * combined_odd * payout_keep - stake, or -stake, matching settled_pnl.",
+      "gridPos": {"h": 10, "w": 16, "x": 8, "y": 58},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {
         "defaults": {},
@@ -510,7 +631,83 @@
         {
           "refId": "A",
           "format": "table",
-          "rawSql": "SELECT s.name AS strategia, s.kind, count(c.id) AS rozliczone, coalesce(sum(CASE WHEN c.status = 'won' THEN c.stake * c.combined_odd * c.payout_keep - c.stake ELSE -c.stake END), 0) AS zysk_netto, sum(CASE WHEN c.status = 'won' THEN c.stake * c.combined_odd * c.payout_keep - c.stake ELSE -c.stake END) / nullif(sum(c.stake), 0) AS yield_netto FROM advisor_strategies s LEFT JOIN advisor_strategy_versions v ON v.strategy_id = s.id LEFT JOIN advisor_coupons c ON c.strategy_version_id = v.id AND c.status IN ('won', 'lost') AND c.combined_odd IS NOT NULL AND $__timeFilter(c.created_at) GROUP BY s.id, s.name, s.kind ORDER BY s.name"
+          "rawSql": "SELECT s.name AS strategia, s.kind, c.mode, count(c.id) AS rozliczone, coalesce(sum(CASE WHEN c.status = 'won' THEN c.stake * c.combined_odd * c.payout_keep - c.stake ELSE -c.stake END), 0) AS zysk_netto, sum(CASE WHEN c.status = 'won' THEN c.stake * c.combined_odd * c.payout_keep - c.stake ELSE -c.stake END) / nullif(sum(c.stake), 0) AS yield_netto FROM advisor_coupons c JOIN advisor_strategy_versions v ON v.id = c.strategy_version_id JOIN advisor_strategies s ON s.id = v.strategy_id WHERE c.status IN ('won', 'lost') AND c.combined_odd IS NOT NULL AND $__timeFilter(c.created_at) GROUP BY s.id, s.name, s.kind, c.mode ORDER BY s.name, c.mode"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "table",
+      "title": "Solo and AKO",
+      "description": "Same rules as /advisor/report. Solo is one leg. AKO is two or more legs and every leg odd is at least 1.20. Share is AKO stake divided by open, won, lost and void stake. keep_full is payout_keep 1.000, keep_taxed is 0.940, keep_pl12 is 0.880.",
+      "gridPos": {"h": 10, "w": 14, "x": 0, "y": 68},
+      "datasource": {"type": "postgres", "uid": "postgres"},
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "ako_share"},
+            "properties": [
+              {"id": "unit", "value": "percentunit"},
+              {"id": "decimals", "value": 1}
+            ]
+          },
+          {
+            "matcher": {"id": "byName", "options": "zysk_netto"},
+            "properties": [
+              {"id": "unit", "value": "currencyPLN"},
+              {"id": "decimals", "value": 2}
+            ]
+          },
+          {
+            "matcher": {"id": "byName", "options": "yield_netto"},
+            "properties": [
+              {"id": "unit", "value": "percentunit"},
+              {"id": "decimals", "value": 2}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "strategia", "desc": false}]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "WITH leg_stats AS (SELECT coupon_id, count(*) AS n_legs, bool_and(odd >= 1.200) AS ako_odds FROM advisor_legs GROUP BY coupon_id), shaped AS (SELECT s.name AS strategia, c.mode, c.status, c.stake, c.combined_odd, c.payout_keep, CASE WHEN coalesce(l.n_legs, 0) = 1 THEN 'solo' WHEN coalesce(l.n_legs, 0) >= 2 AND l.ako_odds THEN 'ako' WHEN coalesce(l.n_legs, 0) >= 2 THEN 'multi_low_odd' ELSE 'empty' END AS ksztalt FROM advisor_coupons c JOIN advisor_strategy_versions v ON v.id = c.strategy_version_id JOIN advisor_strategies s ON s.id = v.strategy_id LEFT JOIN leg_stats l ON l.coupon_id = c.id WHERE $__timeFilter(c.created_at)) SELECT strategia, mode, count(*) FILTER (WHERE status IN ('open', 'won', 'lost', 'void') AND ksztalt = 'solo') AS solo, count(*) FILTER (WHERE status IN ('open', 'won', 'lost', 'void') AND ksztalt = 'ako') AS ako, sum(stake) FILTER (WHERE status IN ('open', 'won', 'lost', 'void') AND ksztalt = 'ako') / nullif(sum(stake) FILTER (WHERE status IN ('open', 'won', 'lost', 'void')), 0) AS ako_share, count(*) FILTER (WHERE payout_keep = 1.000) AS keep_full, count(*) FILTER (WHERE payout_keep = 0.940) AS keep_taxed, count(*) FILTER (WHERE payout_keep = 0.880) AS keep_pl12, count(*) FILTER (WHERE status IN ('won', 'lost') AND combined_odd IS NOT NULL) AS rozliczone, coalesce(sum(CASE WHEN status = 'won' AND combined_odd IS NOT NULL THEN stake * combined_odd * payout_keep - stake WHEN status = 'lost' THEN -stake END), 0) AS zysk_netto, sum(CASE WHEN status = 'won' AND combined_odd IS NOT NULL THEN stake * combined_odd * payout_keep - stake WHEN status = 'lost' THEN -stake END) / nullif(sum(stake) FILTER (WHERE status IN ('won', 'lost') AND combined_odd IS NOT NULL), 0) AS yield_netto FROM shaped GROUP BY strategia, mode ORDER BY strategia, mode"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "table",
+      "title": "Coupon shape and tax",
+      "description": "solo, ako, multi_low_odd and empty, with payout_keep labeled betclic_full (1.000), betclic_taxed (0.940) or pl_12 (0.880).",
+      "gridPos": {"h": 10, "w": 10, "x": 14, "y": 68},
+      "datasource": {"type": "postgres", "uid": "postgres"},
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "stawka"},
+            "properties": [
+              {"id": "unit", "value": "currencyPLN"},
+              {"id": "decimals", "value": 2}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{"displayName": "liczba", "desc": true}]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "WITH leg_stats AS (SELECT coupon_id, count(*) AS n_legs, bool_and(odd >= 1.200) AS ako_odds FROM advisor_legs GROUP BY coupon_id) SELECT s.name AS strategia, c.mode, CASE WHEN coalesce(l.n_legs, 0) = 1 THEN 'solo' WHEN coalesce(l.n_legs, 0) >= 2 AND l.ako_odds THEN 'ako' WHEN coalesce(l.n_legs, 0) >= 2 THEN 'multi_low_odd' ELSE 'empty' END AS ksztalt, CASE c.payout_keep WHEN 1.000 THEN 'betclic_full' WHEN 0.940 THEN 'betclic_taxed' WHEN 0.880 THEN 'pl_12' ELSE c.payout_keep::text END AS podatek, c.status, count(*) AS liczba, sum(c.stake) AS stawka FROM advisor_coupons c JOIN advisor_strategy_versions v ON v.id = c.strategy_version_id JOIN advisor_strategies s ON s.id = v.strategy_id LEFT JOIN leg_stats l ON l.coupon_id = c.id WHERE $__timeFilter(c.created_at) GROUP BY s.name, c.mode, ksztalt, podatek, c.status ORDER BY s.name, c.mode, ksztalt, c.status"
         }
       ]
     },
@@ -519,7 +716,7 @@
       "type": "table",
       "title": "Strategies",
       "description": "Current strategy row and its latest version. Independent of the time picker.",
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 43},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 78},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {"showHeader": true},
@@ -527,7 +724,7 @@
         {
           "refId": "A",
           "format": "table",
-          "rawSql": "SELECT s.name AS strategia, s.kind, s.status, v.version_no, v.prompt_version, v.min_combined_odd FROM advisor_strategies s LEFT JOIN LATERAL (SELECT version_no, prompt_version, min_combined_odd FROM advisor_strategy_versions WHERE strategy_id = s.id ORDER BY version_no DESC LIMIT 1) v ON true ORDER BY s.name"
+          "rawSql": "SELECT s.name AS strategia, s.kind, s.status, v.version_no, v.prompt_version, v.max_legs, v.min_combined_odd, v.candidate_rules FROM advisor_strategies s LEFT JOIN LATERAL (SELECT version_no, prompt_version, max_legs, min_combined_odd, candidate_rules FROM advisor_strategy_versions WHERE strategy_id = s.id ORDER BY version_no DESC LIMIT 1) v ON true ORDER BY s.name"
         }
       ]
     },
@@ -535,7 +732,7 @@
       "id": 104,
       "type": "row",
       "title": "Queues",
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 51},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 86},
       "collapsed": false,
       "panels": []
     },
@@ -544,7 +741,7 @@
       "type": "table",
       "title": "Langfuse outbox",
       "description": "Current rows by status. Independent of the time picker.",
-      "gridPos": {"h": 8, "w": 6, "x": 0, "y": 52},
+      "gridPos": {"h": 8, "w": 6, "x": 0, "y": 87},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {"showHeader": true},
@@ -561,7 +758,7 @@
       "type": "table",
       "title": "Telegram outbox",
       "description": "Current rows by status. Independent of the time picker.",
-      "gridPos": {"h": 8, "w": 6, "x": 6, "y": 52},
+      "gridPos": {"h": 8, "w": 6, "x": 6, "y": 87},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {"showHeader": true},
@@ -577,7 +774,7 @@
       "id": 20,
       "type": "stat",
       "title": "Odds refresh queue",
-      "gridPos": {"h": 8, "w": 4, "x": 12, "y": 52},
+      "gridPos": {"h": 8, "w": 4, "x": 12, "y": 87},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {
         "defaults": {
@@ -607,7 +804,7 @@
       "type": "table",
       "title": "Abandoned deliveries",
       "description": "Latest abandoned Langfuse and Telegram rows. last_error only; the payload is not selected.",
-      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 52},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 87},
       "datasource": {"type": "postgres", "uid": "postgres"},
       "fieldConfig": {"defaults": {}, "overrides": []},
       "options": {

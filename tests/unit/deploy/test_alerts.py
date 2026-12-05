@@ -151,6 +151,10 @@ def test_provisioned_grafana_dashboards() -> None:
             assert "validation_status" in sql
             assert "advisor_langfuse_outbox" in sql
             assert "advisor_telegram_outbox" in sql
+            assert "AS solo" in sql
+            assert "AS ako" in sql
+            assert "payout_keep" in sql
+            assert "betclic_full" in sql
             assert "prompt_text" not in sql
             assert "raw_output" not in sql
             assert "input_json" not in sql
