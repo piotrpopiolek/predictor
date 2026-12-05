@@ -437,6 +437,7 @@ class WaitMark:
 
 
 def attack_sub_key(clock: object, team: object, summary: object) -> str:
+    """Display key kept for cycles stored before sub ids."""
     return f"{clock}|{team}|{summary}"
 
 
@@ -467,8 +468,9 @@ def wait_reopen(
     """Whether a waited state should enter another model call.
 
     The same score stays waited until the wait timer elapses, the Over
-    price jumps, a new red card appears, or a new attacking substitute
-    shows up. A changed candidate set is handled by the window itself.
+    price jumps, a new red card appears, or an attacking substitute appears
+    that was not in the match at the last wait. A changed candidate set is
+    handled by the window itself.
     """
     if (
         mark.evaluated_at.tzinfo is not None
@@ -495,6 +497,9 @@ def _detail_reds(detail: object) -> int:
 def _detail_subs(detail: object) -> frozenset[str]:
     if not isinstance(detail, dict):
         return frozenset()
+    stored = detail.get("attack_sub_ids")
+    if isinstance(stored, list):
+        return frozenset(item for item in stored if isinstance(item, str) and item)
     rows = detail.get("attack_subs")
     if not isinstance(rows, list):
         return frozenset()

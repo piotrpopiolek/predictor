@@ -37,7 +37,6 @@ from predictor.services.advisor.domain import (
     QUOTE_MAX_AGE,
     PlayLimits,
     WaitMark,
-    attack_sub_key,
     wait_reopen,
 )
 from predictor.services.advisor.langfuse import TraceSink
@@ -234,10 +233,7 @@ async def run_tick(
                 ]
                 changes = await load_attack_changes(session, watched) if watched else {}
                 subs = {
-                    fixture_id: frozenset(
-                        attack_sub_key(item.clock, item.team, item.summary)
-                        for item in rows
-                    )
+                    fixture_id: frozenset(item.sub_id for item in rows if item.sub_id)
                     for fixture_id, rows in changes.items()
                 }
                 prepared.append((book, candidates, opened, marks, subs))

@@ -138,7 +138,9 @@ async def load_match_detail(engine: AsyncEngine, fixture_id: int) -> MatchDetail
         form_results = await _recent_results(session, match)
         table = await _group_table(session, match)
         markets = await _live_markets(session, match)
-        attack_subs = await _attack_subs(session, match)
+        shown, every = await _attack_sub_lists(session, match)
+        attack_subs = shown
+        attack_sub_ids = tuple(item.sub_id for item in every if item.sub_id)
         goal_price = await _goal_price(session, match)
         prematch_over25 = await _prematch_over25(session, fixture_id)
         league_avg_goals = await _league_avg_goals(session, match)
@@ -178,6 +180,7 @@ async def load_match_detail(engine: AsyncEngine, fixture_id: int) -> MatchDetail
         stats_2h=tuple(stats_2h),
         prematch_over25=prematch_over25,
         league_avg_goals=league_avg_goals,
+        attack_sub_ids=attack_sub_ids,
     )
 
 
@@ -302,7 +305,10 @@ async def _events(session: AsyncSession, match: LiveMatch) -> list[DetailEvent]:
     return events
 
 
-async def _attack_subs(session: AsyncSession, match: LiveMatch) -> list[AttackChange]:
+async def _attack_sub_lists(
+    session: AsyncSession, match: LiveMatch
+) -> tuple[list[AttackChange], list[AttackChange]]:
+    """Windowed substitutes for the page, and every attacking substitute."""
     assist = aliased(Player)
     rows = (
         await session.execute(
@@ -322,6 +328,7 @@ async def _attack_subs(session: AsyncSession, match: LiveMatch) -> list[AttackCh
             .order_by(
                 FixtureEvent.minute,
                 FixtureEvent.minute_extra.asc().nulls_first(),
+                FixtureEvent.id,
             )
         )
     ).all()
@@ -358,7 +365,7 @@ async def _attack_subs(session: AsyncSession, match: LiveMatch) -> list[AttackCh
         )
         for team_id, player_id, position, grid, starter in spots
     ]
-    return list(
+    shown = list(
         recent_attack_changes(
             subs,
             lineup,
@@ -370,15 +377,30 @@ async def _attack_subs(session: AsyncSession, match: LiveMatch) -> list[AttackCh
             extra=match.extra,
         )
     )
+    every = list(
+        recent_attack_changes(
+            subs,
+            lineup,
+            home_id=match.home_team_id,
+            away_id=match.away_team_id,
+            home=match.home,
+            away=match.away,
+            elapsed=match.elapsed,
+            extra=match.extra,
+            window=None,
+        )
+    )
+    return shown, every
 
 
 async def load_attack_changes(
     session: AsyncSession, matches: Sequence[LiveMatch]
 ) -> dict[int, tuple[AttackChange, ...]]:
-    """Attacking substitutes currently inside the 15-minute window."""
+    """Every attacking substitute in the match, not only the last 15 minutes."""
     found: dict[int, tuple[AttackChange, ...]] = {}
     for match in matches:
-        found[match.fixture_id] = tuple(await _attack_subs(session, match))
+        _shown, every = await _attack_sub_lists(session, match)
+        found[match.fixture_id] = tuple(every)
     return found
 
 

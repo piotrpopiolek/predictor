@@ -370,6 +370,56 @@ def test_recent_attack_changes_marks_striker_on_and_only_winger_off() -> None:
     assert early == ()
 
 
+def test_attack_sub_id_stays_when_the_display_window_moves() -> None:
+    spots = [
+        (1, 11, "F", "4:2", True),
+        (1, 10, "F", "3:1", True),
+        (1, 21, "F", None, False),
+        (1, 22, "F", None, False),
+    ]
+    subs = [
+        (50, None, 1, 10, 21, "Wing", "Striker"),
+        (70, None, 1, 11, 22, "Wing", "Striker"),
+    ]
+    shared = {
+        "home_id": 1,
+        "away_id": 2,
+        "home": "Home",
+        "away": "Away",
+        "extra": None,
+    }
+    at_60 = recent_attack_changes(subs, spots, elapsed=60, **shared)
+    at_80 = recent_attack_changes(subs, spots, elapsed=80, **shared)
+    whole = recent_attack_changes(subs, spots, elapsed=80, window=None, **shared)
+    assert [item.sub_id for item in at_60] == [
+        "50|0|1|10|21|0",
+        "70|0|1|11|22|1",
+    ]
+    assert [item.sub_id for item in at_80] == ["70|0|1|11|22|1"]
+    assert [item.sub_id for item in whole] == [item.sub_id for item in at_60]
+    twins = recent_attack_changes(
+        [
+            (70, None, 1, 21, 22, "Wing", "Striker"),
+            (70, None, 1, 23, 24, "Wing", "Striker"),
+        ],
+        [
+            (1, 11, "F", "4:1", True),
+            (1, 21, "F", None, False),
+            (1, 22, "F", None, False),
+            (1, 23, "F", None, False),
+            (1, 24, "F", None, False),
+        ],
+        elapsed=75,
+        window=None,
+        **shared,
+    )
+    assert twins[0].clock == twins[1].clock == "70'"
+    assert twins[0].team == twins[1].team
+    assert twins[0].summary == twins[1].summary
+    assert twins[0].sub_id == "70|0|1|21|22|0"
+    assert twins[1].sub_id == "70|0|1|23|24|1"
+
+
 def test_select_display_markets_keeps_main_lines_and_next_goal() -> None:
     rows = [
         ("Fulltime Result", "Home", "", Decimal("1.615"), None, False),

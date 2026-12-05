@@ -126,6 +126,34 @@ def test_wait_mark_reads_reds_and_attacking_subs_from_detail() -> None:
     assert empty.odd is None
 
 
+def test_same_display_text_with_a_new_sub_id_reopens() -> None:
+    aged = "50|0|1|10|21|0"
+    arrived = "70|0|1|11|22|1"
+    assert (
+        wait_reopen(
+            _mark(attack_subs=frozenset({aged})),
+            now=_AT + timedelta(minutes=1),
+            wait_minutes=6,
+            odd=Decimal("1.400"),
+            reds=0,
+            attack_subs=frozenset({arrived}),
+        )
+        is True
+    )
+    mark = wait_mark_from_detail(
+        evaluated_at=_AT,
+        odd=Decimal("1.400"),
+        detail={
+            "attack_subs": [
+                {"clock": "70'", "team": "Home", "summary": "wchodzi napastnik"},
+                {"clock": "70'", "team": "Home", "summary": "wchodzi napastnik"},
+            ],
+            "attack_sub_ids": [aged, arrived],
+        },
+    )
+    assert mark.attack_subs == frozenset({aged, arrived})
+
+
 def test_fired_window_reopens_only_when_asked() -> None:
     window = CandidateWindow()
     signature = ((7, "regulation", 0, 2, 3),)

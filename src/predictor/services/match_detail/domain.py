@@ -26,6 +26,22 @@ class AttackChange:
     team: str
     summary: str
     effect: str | None
+    sub_id: str = ""
+
+
+def attack_sub_key(
+    minute: int,
+    minute_extra: int | None,
+    team_id: int,
+    off_id: int | None,
+    on_id: int | None,
+    seq: int,
+) -> str:
+    """Stable id for one substitution row. The 15-minute window does not use it."""
+    extra = 0 if minute_extra is None else minute_extra
+    off = "" if off_id is None else str(off_id)
+    on = "" if on_id is None else str(on_id)
+    return f"{minute}|{extra}|{team_id}|{off}|{on}|{seq}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +174,7 @@ class MatchDetail:
     stats_2h: tuple[DetailStat, ...] = ()
     prematch_over25: str | None = None
     league_avg_goals: str | None = None
+    attack_sub_ids: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Full match-page payload (same sections as /live/match/{id})."""
@@ -260,6 +277,7 @@ class MatchDetail:
                 "attack_subs": [
                     _attack_sub_llm_dict(item) for item in self.attack_subs
                 ],
+                "attack_sub_ids": list(self.attack_sub_ids),
                 "advice": self.advice,
                 "expected_home": self.expected_home,
                 "expected_away": self.expected_away,
@@ -934,17 +952,24 @@ def recent_attack_changes(
     away: str,
     elapsed: int | None,
     extra: int | None,
+    window: int | None = ATTACK_SUB_WINDOW,
 ) -> tuple[AttackChange, ...]:
-    """Attacking substitutions in the last 15 minutes.
+    """Attacking substitutions.
 
-    API-Football stores the player coming off in ``player`` and the player
-    coming on in ``assist``. A centre-forward coming on pushes the game
-    forward. The only winger coming off narrows it.
+    ``window`` is the trailing minutes kept for the match page and the prompt.
+    ``None`` keeps every attacking substitution in the match. ``sub_id`` is
+    the row's place in ``subs``, so it stays put when an older row leaves the
+    window. API-Football stores the player coming off in ``player`` and the
+    player coming on in ``assist``.
     """
     roles = _starter_attack_roles(spots)
-    cutoff = None if elapsed is None else max(0, elapsed - ATTACK_SUB_WINDOW)
+    cutoff = None
+    if window is not None and elapsed is not None:
+        cutoff = max(0, elapsed - window)
     changes: list[AttackChange] = []
-    for minute, minute_extra, team_id, off_id, on_id, off_name, on_name in subs:
+    for seq, row in enumerate(subs):
+        minute, minute_extra, team_id, off_id, on_id, off_name, on_name = row
+        sub_id = attack_sub_key(minute, minute_extra, team_id, off_id, on_id, seq)
         if cutoff is not None and minute < cutoff:
             continue
         off_role = _player_role(off_id, roles, spots)
@@ -956,7 +981,13 @@ def recent_attack_changes(
         effect = _sub_effect(team_id, off_id, off_role, on_role, roles, spots)
         clock = f"{minute}+{minute_extra}'" if minute_extra else f"{minute}'"
         changes.append(
-            AttackChange(clock=clock, team=team, summary=summary, effect=effect)
+            AttackChange(
+                clock=clock,
+                team=team,
+                summary=summary,
+                effect=effect,
+                sub_id=sub_id,
+            )
         )
     return tuple(changes)
 
