@@ -45,6 +45,7 @@ class BetLeg:
     goals_home: int
     goals_away: int
     period: str
+    n: int = 0
 
     def raw_edge(self) -> Decimal:
         return self.probability * self.odd - 1
@@ -61,6 +62,7 @@ class StagedLeg:
     goals_away: int
     period: str
     staged_at: datetime
+    n: int = 0
 
     def as_bet(self) -> BetLeg:
         return BetLeg(
@@ -70,6 +72,7 @@ class StagedLeg:
             goals_home=self.goals_home,
             goals_away=self.goals_away,
             period=self.period,
+            n=self.n,
         )
 
 
@@ -151,6 +154,7 @@ def assemble_coupons(
                 goals_away=leg.goals_away,
                 period=leg.period,
                 staged_at=began,
+                n=leg.n,
             )
         )
     return Assembly(tuple(slips), tuple(held))

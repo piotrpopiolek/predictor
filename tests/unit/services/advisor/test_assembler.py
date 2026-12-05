@@ -116,6 +116,54 @@ def test_taxed_extreme_single_is_placed_and_a_partner_makes_a_pair() -> None:
     assert paired.staged == ()
 
 
+def test_held_leg_survives_a_cycle_that_does_not_list_it() -> None:
+    from predictor.services.advisor.cycle import (
+        CycleCandidate,
+        _slip_legs,
+        _stage_still_valid,
+    )
+
+    held = StagedLeg(
+        fixture_id=7,
+        odd=Decimal("1.40"),
+        probability=Decimal("0.75"),
+        goals_home=2,
+        goals_away=0,
+        period="regulation",
+        staged_at=_NOW,
+        n=2,
+    )
+    assert _stage_still_valid(held, None) is True
+    moved = CycleCandidate(
+        fixture_id=7,
+        period="regulation",
+        goals_home=2,
+        goals_away=0,
+        ordinal=3,
+        candidate_rule="diff2_league",
+        odd=Decimal("1.70"),
+        n=2,
+    )
+    assert _stage_still_valid(held, moved) is False
+    partner = CycleCandidate(
+        fixture_id=9,
+        period="regulation",
+        goals_home=0,
+        goals_away=2,
+        ordinal=3,
+        candidate_rule="diff2_league",
+        odd=Decimal("1.40"),
+        n=2,
+    )
+    rows = _slip_legs((9, 7), {9: partner}, {9}, {7: held})
+    assert rows is not None
+    assert rows[0].fixture_id == 9
+    assert rows[1].fixture_id == 7
+    assert rows[1].odd == Decimal("1.40")
+    assert rows[1].n == 2
+    assert _slip_legs((7,), {}, set(), {}) is None
+
+
 def test_staged_leg_with_a_changed_price_is_not_carried_by_the_assembler() -> None:
     """The caller drops a staged leg whose score or price changed."""
     stale = StagedLeg(

@@ -707,42 +707,67 @@ async def _p9_slips(
                 goals_home=context.goals_home,
                 goals_away=context.goals_away,
                 period=context.period,
+                n=context.n,
             )
         )
-    prior = ()
+    prior: tuple[StagedLeg, ...] = ()
     if staging is not None:
         prior = tuple(
             leg
             for leg in staging.peek(request.strategy_id)
             if leg.fixture_id not in rejected
-            and _stage_matches(leg, by_id.get(leg.fixture_id))
+            and _stage_still_valid(leg, by_id.get(leg.fixture_id))
         )
     assembly = assemble_coupons(bets, book, now=cycle.finished_at, staged=prior)
     if staging is not None:
         staging.replace(request.strategy_id, assembly.staged)
+    held: dict[int, StagedLeg] = {leg.fixture_id: leg for leg in prior}
     slips: list[SandboxSlip] = []
     for slip in assembly.slips:
-        if any(fid not in by_id or fid not in stored for fid in slip.fixture_ids):
+        rows = _slip_legs(slip.fixture_ids, by_id, stored, held)
+        if rows is None:
             continue
-        slips.append(
-            SandboxSlip(
-                tuple(
-                    _leg_snapshot(by_id[fixture_id]) for fixture_id in slip.fixture_ids
-                ),
-                payout_keep=slip.payout_keep,
-            )
-        )
+        slips.append(SandboxSlip(rows, payout_keep=slip.payout_keep))
     return tuple(slips)
 
 
-def _stage_matches(leg: StagedLeg, candidate: CycleCandidate | None) -> bool:
+def _stage_still_valid(leg: StagedLeg, candidate: CycleCandidate | None) -> bool:
+    """Keep a held leg until it reappears with a different score or price."""
     if candidate is None:
-        return False
+        return True
     return (
         candidate.odd == leg.odd
         and candidate.goals_home == leg.goals_home
         and candidate.goals_away == leg.goals_away
         and candidate.period == leg.period
+    )
+
+
+def _slip_legs(
+    fixture_ids: Sequence[int],
+    by_id: dict[int, CycleCandidate],
+    stored: set[int],
+    held: dict[int, StagedLeg],
+) -> tuple[LegSnapshot, ...] | None:
+    rows: list[LegSnapshot] = []
+    for fixture_id in fixture_ids:
+        if fixture_id in by_id and fixture_id in stored:
+            rows.append(_leg_snapshot(by_id[fixture_id]))
+        elif fixture_id in held:
+            rows.append(_staged_snapshot(held[fixture_id]))
+        else:
+            return None
+    return tuple(rows)
+
+
+def _staged_snapshot(leg: StagedLeg) -> LegSnapshot:
+    return LegSnapshot(
+        fixture_id=leg.fixture_id,
+        period=leg.period,
+        goals_home=leg.goals_home,
+        goals_away=leg.goals_away,
+        odd=leg.odd,
+        n=leg.n,
     )
 
 
