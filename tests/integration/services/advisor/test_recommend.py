@@ -117,7 +117,14 @@ async def test_expire_and_withdraw_skip_a_placed_coupon() -> None:
     try:
         async with factory() as session, session.begin():
             coupon_id = await _proposed(session)
-            version = await session.scalar(select(AdvisorStrategyVersion))
+            version = await session.scalar(
+                select(AdvisorStrategyVersion)
+                .join(
+                    AdvisorStrategy,
+                    AdvisorStrategy.id == AdvisorStrategyVersion.strategy_id,
+                )
+                .where(AdvisorStrategy.name == "reco-llm")
+            )
             assert version is not None
             session.add(
                 AdvisorCoupon(
