@@ -175,6 +175,8 @@ def _ground_candidate(
             continue
         if _reason_allowed(reason, context):
             kept.append(reason)
+    if context is not None and _reds(context) > 0 and ReasonCode.RED_CARD not in kept:
+        kept.append(ReasonCode.RED_CARD)
     if decision == "bet" and not kept:
         decision = "wait"
     if not kept:
@@ -214,9 +216,11 @@ def _stats_present(context: Mapping[str, Any]) -> bool:
 
 def _reds(context: Mapping[str, Any]) -> int:
     match = context.get("match")
-    if not isinstance(match, Mapping):
-        return 0
-    return _count(match.get("home_reds")) + _count(match.get("away_reds"))
+    if isinstance(match, Mapping):
+        nested = _count(match.get("home_reds")) + _count(match.get("away_reds"))
+        if nested:
+            return nested
+    return _count(context.get("home_reds")) + _count(context.get("away_reds"))
 
 
 def _count(value: object) -> int:

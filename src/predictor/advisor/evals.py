@@ -36,6 +36,9 @@ from predictor.services.advisor.evals import (
     ModelCall,
     brier_score,
     calibration_bias,
+    describe_golden_misses,
+    describe_pair_misses,
+    describe_stability_misses,
     discrimination_spread,
     expected_calibration_error,
     gate_failures,
@@ -82,10 +85,13 @@ async def _run(mode: str) -> int:
         model=settings.llm_model,
     )
     schema = response_json_schema(LlmDecision)
+    notes: tuple[str, ...] = ()
     if mode == "golden":
-        metrics = await _golden(provider, settings, schema)
+        metrics, notes = await _golden(provider, settings, schema)
     else:
         metrics = await _replay(provider, settings, schema)
+    for note in notes:
+        print(note)
     print(_render(metrics), end="")
     missed = gate_failures(metrics)
     if missed:
@@ -97,23 +103,30 @@ async def _run(mode: str) -> int:
 
 async def _golden(
     provider: GeminiProvider, settings: AdvisorSettings, schema: Mapping[str, Any]
-) -> EvalMetrics:
+) -> tuple[EvalMetrics, tuple[str, ...]]:
     document = json.loads(_CASES.read_text(encoding="utf-8"))
     matches = document["matches"]
     first = await _score_matches(provider, settings, schema, matches)
     second = await _score_matches(provider, settings, schema, matches)
     by_id = {item.fixture_id: item for item in first}
     named = {str(spec["id"]): by_id[int(spec["fixture_id"])] for spec in matches}
-    failures = [golden_failures(spec, named[str(spec["id"])]) for spec in matches]
-    failures.extend(pair_failures(spec, named) for spec in document["pairs"])
+    names = {int(spec["fixture_id"]): str(spec["id"]) for spec in matches}
+    case_sets = [golden_failures(spec, named[str(spec["id"])]) for spec in matches]
+    pair_sets = [pair_failures(spec, named) for spec in document["pairs"]]
+    notes = (
+        describe_golden_misses(matches, named)
+        + describe_pair_misses(document["pairs"], named)
+        + describe_stability_misses(first, second, names)
+    )
     invalid = sum(1 for item in (*first, *second) if not item.validation_ok)
     agreement, gap = stability_scores(first, second)
-    return EvalMetrics(
+    metrics = EvalMetrics(
         validation_failures=invalid,
-        golden_pass_rate=golden_pass_rate(failures),
+        golden_pass_rate=golden_pass_rate(case_sets + pair_sets),
         stability_agreement=agreement,
         mean_abs_prob_diff=gap,
     )
+    return metrics, notes
 
 
 async def _replay(
@@ -269,8 +282,10 @@ def _detail(spec: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "minute": spec.get("minute"),
         "stats_available": spec.get("stats_available", False),
-        "home_reds": spec.get("home_reds", 0),
-        "away_reds": spec.get("away_reds", 0),
+        "match": {
+            "home_reds": spec.get("home_reds", 0),
+            "away_reds": spec.get("away_reds", 0),
+        },
         "stats": stats or None,
         "stats_2h": second or None,
     }

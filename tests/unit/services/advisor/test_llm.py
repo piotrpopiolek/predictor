@@ -595,6 +595,22 @@ def test_p9_accepts_bets_without_coupons_and_checks_reasons() -> None:
     assert [item.value for item in waited.decision.candidates[0].reasons] == [
         "odd_too_low"
     ]
+    added = json.loads(raw)
+    added["candidates"][0]["reasons"] = ["favorite_pressure"]
+    with_card = review_model_output(
+        json.dumps(added),
+        _playable(1, 2),
+        set(),
+        min_odd=MIN,
+        max_legs=2,
+        prompt_version="p9",
+        contexts={1: {"match": {"home_reds": 0, "away_reds": 1}}},
+    )
+    assert with_card.decision is not None
+    assert [item.value for item in with_card.decision.candidates[0].reasons] == [
+        "favorite_pressure",
+        "red_card",
+    ]
 
 
 class _Status(Exception):

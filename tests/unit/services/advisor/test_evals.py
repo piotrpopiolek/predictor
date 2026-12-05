@@ -15,6 +15,9 @@ from predictor.services.advisor.evals import (
     ModelCall,
     brier_score,
     calibration_bias,
+    describe_golden_misses,
+    describe_pair_misses,
+    describe_stability_misses,
     discrimination_spread,
     expected_calibration_error,
     gate_failures,
@@ -155,6 +158,32 @@ def test_pairs_require_order_and_the_named_label() -> None:
         {"high": "red_low", "low": "red_high", "require_reason": "red_card"},
         calls,
     )
+
+
+def test_miss_lines_name_the_case_and_both_labels() -> None:
+    calls = {
+        "neutral": _call(1, decision="bet", probability=Decimal("0.70")),
+        "pressure_high": _call(11, probability=Decimal("0.50"), decision="wait"),
+        "pressure_low": _call(12, probability=Decimal("0.60"), decision="reject"),
+    }
+    golden = describe_golden_misses(
+        ({"id": "neutral", "near_fair": True, "stats_available": True},),
+        calls,
+    )
+    assert golden == (
+        "golden neutral: near_fair; bet p=0.70 reasons=favorite_pressure",
+    )
+    pairs = describe_pair_misses(
+        ({"name": "pressure_2h", "high": "pressure_high", "low": "pressure_low"},),
+        calls,
+    )
+    assert pairs[0].startswith("pair pressure_2h: order;")
+    flipped = describe_stability_misses(
+        (_call(1, decision="wait", probability=Decimal("0.54")),),
+        (_call(1, decision="bet", probability=Decimal("0.55")),),
+        {1: "minute_late"},
+    )
+    assert flipped == ("stability minute_late: wait 0.54 -> bet 0.55",)
 
 
 def test_stability_agreement_and_probability_gap() -> None:

@@ -150,6 +150,62 @@ def golden_pass_rate(failure_sets: Sequence[Sequence[str]]) -> Decimal:
     return _q(Decimal(passed) / Decimal(len(failure_sets)))
 
 
+def describe_golden_misses(
+    specs: Sequence[Mapping[str, Any]], calls: Mapping[str, ModelCall]
+) -> tuple[str, ...]:
+    """One line per frozen case the first run missed."""
+    lines: list[str] = []
+    for spec in specs:
+        name = str(spec["id"])
+        failed = golden_failures(spec, calls[name])
+        if failed:
+            lines.append(
+                f"golden {name}: {', '.join(failed)}; {_snapshot(calls[name])}"
+            )
+    return tuple(lines)
+
+
+def describe_pair_misses(
+    specs: Sequence[Mapping[str, Any]], calls: Mapping[str, ModelCall]
+) -> tuple[str, ...]:
+    """One line per contrastive pair the first run missed."""
+    lines: list[str] = []
+    for spec in specs:
+        failed = pair_failures(spec, calls)
+        if not failed:
+            continue
+        high_name = str(spec["high"])
+        low_name = str(spec["low"])
+        lines.append(
+            f"pair {spec['name']}: {', '.join(failed)}; "
+            f"{high_name} {_snapshot(calls[high_name])}; "
+            f"{low_name} {_snapshot(calls[low_name])}"
+        )
+    return tuple(lines)
+
+
+def describe_stability_misses(
+    first: Sequence[ModelCall],
+    second: Sequence[ModelCall],
+    names: Mapping[int, str],
+) -> tuple[str, ...]:
+    """Cases whose decision label changed between the two runs."""
+    if len(first) != len(second):
+        raise ValueError("the two runs need the same calls")
+    lines: list[str] = []
+    for left, right in zip(first, second, strict=True):
+        if left.fixture_id != right.fixture_id:
+            raise ValueError("runs are not aligned")
+        if left.decision == right.decision:
+            continue
+        name = names.get(left.fixture_id, str(left.fixture_id))
+        lines.append(
+            f"stability {name}: {left.decision} {left.probability}"
+            f" -> {right.decision} {right.probability}"
+        )
+    return tuple(lines)
+
+
 def stability_scores(
     first: Sequence[ModelCall], second: Sequence[ModelCall]
 ) -> tuple[Decimal, Decimal]:
@@ -381,6 +437,11 @@ def _bucket(probability: Decimal) -> str:
     if probability < Decimal("0.75"):
         return "65_75"
     return "ge_75"
+
+
+def _snapshot(call: ModelCall) -> str:
+    reasons = ",".join(call.reasons) if call.reasons else "-"
+    return f"{call.decision} p={call.probability} reasons={reasons}"
 
 
 def _count(value: object) -> int:

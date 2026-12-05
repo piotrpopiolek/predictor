@@ -129,6 +129,9 @@ def test_render_v9_prompt_uses_no_vig_and_removes_coupon_assembly() -> None:
     assert "tie_deficit_v2" in prompt
     assert "odd_too_low applies only to a short Over price" in prompt
     assert "never be attached to a bet decision" in prompt
+    assert "reasons must include red_card" in prompt
+    assert "within 0.04 of fair_prob_pct / 100" in prompt
+    assert "2 to 4 shots_on" in prompt
     assert prompt.endswith(json.dumps(body, ensure_ascii=True))
 
 
