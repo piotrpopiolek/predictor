@@ -351,6 +351,8 @@ async def _seed(session) -> None:
         versions[name] = version
     await session.flush()
     taxed = versions["pool-tick-c"]
+    # Void stake counts toward the 1000 PLN tax threshold and leaves the
+    # 500 PLN sandbox bankroll intact, so the next solo can still be placed.
     coupon = AdvisorCoupon(
         mode="sandbox",
         strategy_version_id=taxed.id,
