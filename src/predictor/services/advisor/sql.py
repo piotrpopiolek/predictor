@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from predictor.constants import FINISHED_FIXTURE_STATUSES
 from predictor.models.advisor import (
     AdvisorCycle,
     AdvisorDecision,
@@ -18,15 +19,31 @@ from predictor.models.advisor import (
     AdvisorStrategy,
     AdvisorStrategyVersion,
 )
-from predictor.models.catalog import OddsLiveBet
-from predictor.models.odds import FixtureOddsLive
+from predictor.models.catalog import League, OddsBet, OddsLiveBet
+from predictor.models.children import FixtureStatistic
+from predictor.models.fixtures import Fixture
+from predictor.models.odds import FixtureOdds, FixtureOddsLive
 from predictor.services.advisor.domain import (
     EXTRA_TIME_OVER_UNDER,
     REGULATION_OVER_UNDER,
     Period,
+    PoolFacts,
     over_line_matches,
+    over_odd_change,
     over_under_market,
 )
+
+_OVER25_MARKET = "goals over/under"
+_OVER25_LABEL = "over 2.5"
+_LIVE_STAT_PERIODS = ("FT", "2H")
+_LIVE_STAT_TYPES = (
+    "Shots on Goal",
+    "Total Shots",
+    "Corner Kicks",
+    "expected_goals",
+)
+_LEAGUE_SAMPLE = 50
+_MOVE_LOOKBACK = timedelta(minutes=12)
 
 
 class _PeriodOverCandidate(Protocol):
@@ -400,6 +417,217 @@ async def last_signature(
         except KeyError, TypeError, ValueError:
             continue
     return tuple(sorted(keys))
+
+
+async def load_pool_facts(
+    session: AsyncSession,
+    fixture_ids: Sequence[int],
+    *,
+    now: datetime,
+) -> dict[int, PoolFacts]:
+    """League type, prematch Over 2.5, live stats and historical league goals."""
+    if not fixture_ids:
+        return {}
+    ids = list(dict.fromkeys(fixture_ids))
+    leagues = await _fixture_leagues(session, ids)
+    over25 = await _prematch_over25(session, ids)
+    with_stats = await _fixtures_with_stats(session, ids)
+    averages = await _league_goal_averages(
+        session, {league_id for league_id, _name in leagues.values()}, now
+    )
+    return {
+        fixture_id: PoolFacts(
+            league_type=leagues.get(fixture_id, (0, ""))[1],
+            prematch_over25=over25.get(fixture_id),
+            stats_available=fixture_id in with_stats,
+            league_avg_goals=averages.get(leagues.get(fixture_id, (0, ""))[0]),
+        )
+        for fixture_id in ids
+    }
+
+
+async def load_over_odd_changes(
+    session: AsyncSession,
+    quotes: Mapping[int, Sequence[OverUnderRow]],
+    *,
+    now: datetime,
+) -> dict[int, Decimal]:
+    """Over N+0.5 move versus the earliest same-score price 5–12 minutes earlier."""
+    current = _current_overs(quotes)
+    if not current:
+        return {}
+    # The 5–12 minute window is measured from the quote, which can be older than now.
+    oldest = min(row.captured_at for row in current.values())
+    since = min(now, oldest) - _MOVE_LOOKBACK
+    history = await _recent_overs(session, tuple(current), since=since)
+    changes: dict[int, Decimal] = {}
+    for fixture_id, odd, captured, rows in _priced_history(current, history):
+        change = over_odd_change(odd, captured, rows)
+        if change is not None:
+            changes[fixture_id] = change
+    return changes
+
+
+def _current_overs(
+    quotes: Mapping[int, Sequence[OverUnderRow]],
+) -> dict[int, OverUnderRow]:
+    found: dict[int, OverUnderRow] = {}
+    for fixture_id, rows in quotes.items():
+        for row in rows:
+            if row.market != REGULATION_OVER_UNDER:
+                continue
+            if row.home_goals is None or row.away_goals is None:
+                continue
+            n = row.home_goals + row.away_goals
+            if not over_line_matches(row.label, row.handicap, n):
+                continue
+            if not row.tradable:
+                continue
+            found[fixture_id] = row
+            break
+    return found
+
+
+def _priced_history(
+    current: Mapping[int, OverUnderRow],
+    history: Sequence[tuple[int, datetime, Decimal, int | None, int | None, str, str]],
+) -> tuple[tuple[int, Decimal, datetime, tuple[tuple[datetime, Decimal], ...]], ...]:
+    grouped: dict[int, list[tuple[datetime, Decimal]]] = {}
+    for fixture_id, captured, odd, home, away, label, handicap in history:
+        quote = current.get(fixture_id)
+        if quote is None or home != quote.home_goals or away != quote.away_goals:
+            continue
+        n = home + away if home is not None and away is not None else -1
+        if not over_line_matches(label, handicap, n):
+            continue
+        grouped.setdefault(fixture_id, []).append((captured, odd))
+    return tuple(
+        (fixture_id, row.odd, row.captured_at, tuple(grouped.get(fixture_id, ())))
+        for fixture_id, row in current.items()
+    )
+
+
+async def _fixture_leagues(
+    session: AsyncSession, fixture_ids: Sequence[int]
+) -> dict[int, tuple[int, str]]:
+    rows = (
+        await session.execute(
+            select(Fixture.id, Fixture.league_id, League.type)
+            .join(League, League.id == Fixture.league_id)
+            .where(Fixture.id.in_(fixture_ids))
+        )
+    ).all()
+    found: dict[int, tuple[int, str]] = {}
+    for fixture_id, league_id, league_type in rows:
+        kind = "" if league_type is None else str(league_type)
+        found[int(fixture_id)] = (int(league_id), kind)
+    return found
+
+
+async def _prematch_over25(
+    session: AsyncSession, fixture_ids: Sequence[int]
+) -> dict[int, Decimal]:
+    rows = (
+        await session.execute(
+            select(FixtureOdds.fixture_id, func.avg(FixtureOdds.odd))
+            .join(OddsBet, OddsBet.id == FixtureOdds.bet_id)
+            .where(FixtureOdds.fixture_id.in_(fixture_ids))
+            .where(func.lower(OddsBet.name) == _OVER25_MARKET)
+            .where(func.lower(FixtureOdds.value_label) == _OVER25_LABEL)
+            .group_by(FixtureOdds.fixture_id)
+        )
+    ).all()
+    return {
+        int(fixture_id): Decimal(str(average)).quantize(Decimal("0.001"))
+        for fixture_id, average in rows
+        if average is not None
+    }
+
+
+async def _fixtures_with_stats(
+    session: AsyncSession, fixture_ids: Sequence[int]
+) -> frozenset[int]:
+    rows = await session.scalars(
+        select(FixtureStatistic.fixture_id)
+        .where(FixtureStatistic.fixture_id.in_(fixture_ids))
+        .where(FixtureStatistic.period.in_(_LIVE_STAT_PERIODS))
+        .where(FixtureStatistic.stat_type.in_(_LIVE_STAT_TYPES))
+        .where(FixtureStatistic.stat_value.is_not(None))
+        .where(FixtureStatistic.stat_value != "")
+        .distinct()
+    )
+    return frozenset(int(fixture_id) for fixture_id in rows)
+
+
+async def _league_goal_averages(
+    session: AsyncSession, league_ids: set[int], now: datetime
+) -> dict[int, Decimal]:
+    if not league_ids:
+        return {}
+    total = Fixture.goals_home_fulltime + Fixture.goals_away_fulltime
+    rows = (
+        await session.execute(
+            select(Fixture.league_id, func.avg(total), func.count())
+            .where(Fixture.league_id.in_(league_ids))
+            .where(Fixture.status_short.in_(tuple(FINISHED_FIXTURE_STATUSES)))
+            .where(Fixture.date < now)
+            .where(Fixture.goals_home_fulltime.is_not(None))
+            .where(Fixture.goals_away_fulltime.is_not(None))
+            .group_by(Fixture.league_id)
+        )
+    ).all()
+    averages: dict[int, Decimal] = {}
+    for league_id, average, count in rows:
+        if league_id is None or average is None or int(count) < _LEAGUE_SAMPLE:
+            continue
+        averages[int(league_id)] = Decimal(str(average)).quantize(Decimal("0.01"))
+    return averages
+
+
+async def _recent_overs(
+    session: AsyncSession,
+    fixture_ids: Sequence[int],
+    *,
+    since: datetime,
+) -> tuple[tuple[int, datetime, Decimal, int | None, int | None, str, str], ...]:
+    bets = (
+        await session.execute(
+            select(OddsLiveBet.id).where(
+                func.lower(OddsLiveBet.name) == REGULATION_OVER_UNDER
+            )
+        )
+    ).all()
+    if not bets:
+        return ()
+    rows = (
+        await session.execute(
+            select(
+                FixtureOddsLive.fixture_id,
+                FixtureOddsLive.captured_at,
+                FixtureOddsLive.odd,
+                FixtureOddsLive.home_goals,
+                FixtureOddsLive.away_goals,
+                FixtureOddsLive.value_label,
+                FixtureOddsLive.handicap,
+            )
+            .where(FixtureOddsLive.fixture_id.in_(fixture_ids))
+            .where(FixtureOddsLive.bet_id.in_([int(row[0]) for row in bets]))
+            .where(FixtureOddsLive.captured_at >= since)
+            .where(func.lower(FixtureOddsLive.value_label).like("over%"))
+        )
+    ).all()
+    return tuple(
+        (
+            int(fixture_id),
+            captured,
+            odd,
+            home,
+            away,
+            str(label),
+            str(handicap or ""),
+        )
+        for fixture_id, captured, odd, home, away, label, handicap in rows
+    )
 
 
 def _candidate_ordinal(item: Mapping[str, Any]) -> int:

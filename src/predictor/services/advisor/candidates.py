@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
 from predictor.services.advisor.cycle import CycleCandidate
 from predictor.services.advisor.domain import (
+    LLM_MAX_FAVORITE_ODD,
     LLM_SINGLE_MIN_ODD,
     LLM_STATUSES,
     MIN_ANALYSIS_ODD,
@@ -16,13 +17,28 @@ from predictor.services.advisor.domain import (
     LineQuote,
     Period,
     PlayLimits,
+    PoolFacts,
     assess,
     over_line_matches,
     over_under_market,
     period_for,
+    pool_hygiene_miss,
+    pool_shape,
     prompt_gate_misses,
+    under_line_matches,
 )
 from predictor.services.advisor.sql import OverUnderRow
+from predictor.services.live_board.domain import (
+    FirstLegScore,
+    LiveMatch,
+    favorite_outnumbered_after_red,
+    favorite_prematch_odd,
+    is_favorite_losing,
+    is_opening_leg,
+    is_second_leg,
+    is_tie_deficit,
+    next_goal_reasons,
+)
 from predictor.services.next_goal_rules import match_minute
 
 StateKey = tuple[int, str, int, int, int]
@@ -41,6 +57,9 @@ class MatchSnapshot:
     rule: str
     league_id: int = 0
     favorite_odd: Decimal | None = None
+    league_type: str = ""
+    prematch_over25: Decimal | None = None
+    stats_available: bool = False
 
 
 def candidate_signature(
@@ -161,6 +180,152 @@ def lone_candidate_allowed(
     return sole.odd >= max(min_combined_odd, LLM_SINGLE_MIN_ODD)
 
 
+_LEGACY_RULES = frozenset({"favorite_losing", "tie_deficit"})
+
+
+def select_strategy_snapshots(
+    matches: Sequence[LiveMatch],
+    rules: Sequence[str],
+    *,
+    facts: Mapping[int, PoolFacts] | None = None,
+    quotes: Mapping[int, Sequence[OverUnderRow]] | None = None,
+    now: datetime | None = None,
+    first_legs: Mapping[int, FirstLegScore] | None = None,
+    opening_leg_ids: Collection[int] | None = None,
+) -> tuple[MatchSnapshot, ...]:
+    """One snapshot per match, using the first requested rule that fits.
+
+    Legacy ``favorite_losing`` / ``tie_deficit`` follow the next-goal board.
+    Pool rules A/B/C also require the quote hygiene (stats, 90s, overround).
+    """
+    known = facts or {}
+    priced = quotes or {}
+    legs = first_legs or {}
+    openings = opening_leg_ids or ()
+    chosen: list[MatchSnapshot] = []
+    for match in matches:
+        rule = _first_rule(
+            match,
+            rules,
+            facts=known.get(match.fixture_id, PoolFacts()),
+            rows=priced.get(match.fixture_id, ()),
+            now=now,
+            first_leg=legs.get(match.fixture_id),
+            opening=match.fixture_id in openings,
+        )
+        if rule is None:
+            continue
+        context = known.get(match.fixture_id, PoolFacts())
+        chosen.append(_snapshot(match, rule, context))
+    return tuple(chosen)
+
+
+def _first_rule(
+    match: LiveMatch,
+    rules: Sequence[str],
+    *,
+    facts: PoolFacts,
+    rows: Sequence[OverUnderRow],
+    now: datetime | None,
+    first_leg: FirstLegScore | None,
+    opening: bool,
+) -> str | None:
+    legacy = next_goal_reasons(match, first_leg, opening_leg=opening)
+    trailing, deficit = _pool_flags(match, first_leg, opening)
+    minute = match_minute(match.status_short, match.elapsed, match.extra)
+    scored = match.goals_home is not None and match.goals_away is not None
+    for rule in rules:
+        if rule in _LEGACY_RULES:
+            if rule in legacy:
+                return rule
+            continue
+        if not scored:
+            continue
+        if not pool_shape(
+            rule,
+            league_type=facts.league_type,
+            goals_home=int(match.goals_home or 0),
+            goals_away=int(match.goals_away or 0),
+            minute=minute,
+            prematch_over25=facts.prematch_over25,
+            favorite_trailing=trailing and _short_favorite(match),
+            tie_deficit=deficit and _short_favorite(match),
+        ):
+            continue
+        if _pool_quote_miss(match, rows, now, facts.stats_available) is not None:
+            continue
+        return rule
+    return None
+
+
+def _pool_flags(
+    match: LiveMatch, first_leg: FirstLegScore | None, opening: bool
+) -> tuple[bool, bool]:
+    if opening or is_opening_leg(match.round, match.leg):
+        return False, False
+    if favorite_outnumbered_after_red(match):
+        return False, False
+    return_leg = is_second_leg(match.round, match.leg) or first_leg is not None
+    trailing = (not return_leg) and is_favorite_losing(match)
+    return trailing, is_tie_deficit(match, first_leg)
+
+
+def _short_favorite(match: LiveMatch) -> bool:
+    odd = favorite_prematch_odd(match)
+    return odd is not None and odd < LLM_MAX_FAVORITE_ODD
+
+
+def _pool_quote_miss(
+    match: LiveMatch,
+    rows: Sequence[OverUnderRow],
+    now: datetime | None,
+    stats_available: bool,
+) -> str | None:
+    if now is None or match.goals_home is None or match.goals_away is None:
+        return "quote_age"
+    quote = quote_for_period(
+        rows,
+        period=Period.REGULATION,
+        goals_home=match.goals_home,
+        goals_away=match.goals_away,
+        extratime_home=match.et_home,
+        extratime_away=match.et_away,
+    )
+    odd = None if quote is None else quote.odd
+    under = None if quote is None else quote.under_odd
+    captured = None if quote is None else quote.captured_at
+    if quote is None or not quote.tradable:
+        return "odd"
+    return pool_hygiene_miss(
+        period=Period.REGULATION,
+        status_short=match.status_short,
+        odd=odd,
+        under_odd=under,
+        captured_at=captured,
+        now=now,
+        stats_available=stats_available,
+    )
+
+
+def _snapshot(match: LiveMatch, rule: str, facts: PoolFacts) -> MatchSnapshot:
+    return MatchSnapshot(
+        fixture_id=match.fixture_id,
+        status_short=match.status_short,
+        elapsed=match.elapsed,
+        extra=match.extra,
+        goals_home=match.goals_home,
+        goals_away=match.goals_away,
+        extratime_home=match.et_home,
+        extratime_away=match.et_away,
+        rule=rule,
+        league_id=match.league_id,
+        favorite_odd=favorite_prematch_odd(match),
+        league_type=facts.league_type,
+        prematch_over25=facts.prematch_over25,
+        stats_available=facts.stats_available,
+    )
+
+
 def quote_for_period(
     rows: Sequence[OverUnderRow],
     *,
@@ -189,17 +354,25 @@ def quote_for_period(
         board = (goals_home, goals_away)
     if board is None:
         return None
+    over = None
+    under = None
     for row in rows:
         if row.market != market:
             continue
         if (row.home_goals, row.away_goals) != board:
             continue
-        if not over_line_matches(row.label, row.handicap, n):
-            continue
-        return LineQuote(
-            odd=row.odd, tradable=row.tradable, captured_at=row.captured_at
-        )
-    return None
+        if over_line_matches(row.label, row.handicap, n):
+            over = row
+        elif under_line_matches(row.label, row.handicap, n):
+            under = row
+    if over is None:
+        return None
+    return LineQuote(
+        odd=over.odd,
+        tradable=over.tradable,
+        captured_at=over.captured_at,
+        under_odd=None if under is None else under.odd,
+    )
 
 
 def fixtures_needing_odds_refresh(

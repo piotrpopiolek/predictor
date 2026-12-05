@@ -27,6 +27,7 @@ from predictor.services.next_goal_rules import (
 from predictor.services.next_goal_rules import match_minute
 
 _ODD_QUANTUM = Decimal("0.001")
+_RATE_QUANTUM = Decimal("0.0001")
 _MONEY_QUANTUM = Decimal("0.01")
 _ONE = Decimal(1)
 # Single-leg floor to enter LLM analysis. Coupon profitability stays on
@@ -51,6 +52,27 @@ LLM_SHORT_ODD_AFTER_MINUTE = 60
 LLM_SINGLE_MIN_ODD = Decimal("1.800")
 # Default last regulation minute on a new strategy version.
 MAX_MINUTE_REGULATION = 83
+# Pools A/B/C. The live next-goal board keeps QUOTE_MAX_AGE and G1 (N ≤ 2).
+POOL_QUOTE_MAX_AGE = timedelta(seconds=90)
+POOL_MAX_OVERROUND = Decimal("1.085")
+POOL_MIN_ODD = Decimal("1.250")
+POOL_MAX_PERIOD_GOALS = 3
+POOL_MIN_MINUTE = 46
+POOL_DRAW_MIN_MINUTE = 56
+POOL_MAX_MINUTE = 75
+POOL_HIGH_SCORING_OVER25 = Decimal("1.550")
+RULE_DIFF2_LEAGUE = "diff2_league"
+RULE_HIGH_O25_DRAW = "high_o25_draw"
+RULE_FAVORITE_LOSING_V2 = "favorite_losing_v2"
+RULE_TIE_DEFICIT_V2 = "tie_deficit_v2"
+_POOL_RULES = frozenset(
+    {
+        RULE_DIFF2_LEAGUE,
+        RULE_HIGH_O25_DRAW,
+        RULE_FAVORITE_LOSING_V2,
+        RULE_TIE_DEFICIT_V2,
+    }
+)
 
 REGULATION_OVER_UNDER = "over/under line"
 # Live dictionary name (lowercased). Same Over value labels as regulation.
@@ -113,10 +135,40 @@ class StateKey:
 
 
 @dataclass(frozen=True, slots=True)
+class PoolFacts:
+    """Market context for pools A/B/C. The next-goal board does not read it."""
+
+    league_type: str = ""
+    prematch_over25: Decimal | None = None
+    stats_available: bool = False
+    league_avg_goals: Decimal | None = None
+    odd_change_10m: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class LineQuote:
     odd: Decimal | None
     tradable: bool
     captured_at: datetime | None
+    under_odd: Decimal | None = None
+
+    def overround(self) -> Decimal | None:
+        """Book of Over and Under. None until both prices exist."""
+        if self.odd is None or self.under_odd is None:
+            return None
+        if self.odd <= _ONE or self.under_odd <= _ONE:
+            return None
+        book = _ONE / self.odd + _ONE / self.under_odd
+        return book.quantize(_RATE_QUANTUM, rounding=ROUND_HALF_UP)
+
+    def fair_probability(self) -> Decimal | None:
+        """No-vig probability of Over. None until the book is known."""
+        book = self.overround()
+        if book is None or self.odd is None or book == 0:
+            return None
+        return ((_ONE / self.odd) / book).quantize(
+            _RATE_QUANTUM, rounding=ROUND_HALF_UP
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,13 +253,23 @@ def over_half_line(n: int) -> Decimal:
 
 def over_line_matches(label: str, handicap: str, n: int) -> bool:
     """True when this live row is Over N+0.5, not another total."""
+    return _half_line_matches(label, handicap, n, "over")
+
+
+def under_line_matches(label: str, handicap: str, n: int) -> bool:
+    """True when this live row is Under N+0.5, the other side of the book."""
+    return _half_line_matches(label, handicap, n, "under")
+
+
+def _half_line_matches(label: str, handicap: str, n: int, side: str) -> bool:
     target = over_half_line(n)
     folded = " ".join(label.strip().casefold().split())
     handicap_line = _line_number(handicap)
-    if folded == "over" and handicap_line == target:
+    if folded == side and handicap_line == target:
         return True
-    if folded.startswith("over "):
-        named = _line_number(folded.removeprefix("over "))
+    prefix = f"{side} "
+    if folded.startswith(prefix):
+        named = _line_number(folded.removeprefix(prefix))
         return named == target and handicap_line in (None, target)
     return False
 
@@ -256,6 +318,110 @@ def assess(candidate: CandidateView, limits: PlayLimits, now: datetime) -> Playa
 def wait_continues(started: Period, current: Period) -> bool:
     """A wait does not cross from regulation into extra time."""
     return started == current
+
+
+def pool_shape(
+    rule: str,
+    *,
+    league_type: str,
+    goals_home: int,
+    goals_away: int,
+    minute: int | None,
+    prematch_over25: Decimal | None,
+    favorite_trailing: bool,
+    tie_deficit: bool,
+) -> bool:
+    """Score and clock shape of one pool rule. Hygiene is separate."""
+    if rule not in _POOL_RULES:
+        return False
+    total = goals_home + goals_away
+    margin = abs(goals_home - goals_away)
+    if rule == RULE_DIFF2_LEAGUE:
+        return (
+            league_type.casefold() == "league"
+            and margin >= 2
+            and total <= POOL_MAX_PERIOD_GOALS
+            and _minute_in(minute, POOL_MIN_MINUTE, POOL_MAX_MINUTE)
+        )
+    if rule == RULE_HIGH_O25_DRAW:
+        return (
+            goals_home == goals_away
+            and total <= LLM_MAX_PERIOD_GOALS
+            and prematch_over25 is not None
+            and prematch_over25 < POOL_HIGH_SCORING_OVER25
+            and _minute_in(minute, POOL_DRAW_MIN_MINUTE, POOL_MAX_MINUTE)
+        )
+    if rule == RULE_FAVORITE_LOSING_V2:
+        return favorite_trailing and _open_score(total, minute)
+    return tie_deficit and _open_score(total, minute)
+
+
+def pool_hygiene_miss(
+    *,
+    period: Period | None,
+    status_short: str,
+    odd: Decimal | None,
+    under_odd: Decimal | None,
+    captured_at: datetime | None,
+    now: datetime,
+    stats_available: bool,
+) -> str | None:
+    """Why a shaped pool match is not quotable. None means it passes."""
+    if period is not Period.REGULATION or status_short not in LLM_STATUSES:
+        return "period"
+    if not stats_available:
+        return "stats"
+    if odd is None or odd < POOL_MIN_ODD:
+        return "odd"
+    book = LineQuote(
+        odd=odd, tradable=True, captured_at=captured_at, under_odd=under_odd
+    ).overround()
+    if book is None or book > POOL_MAX_OVERROUND:
+        return "overround"
+    if captured_at is None or _stale(captured_at, now, POOL_QUOTE_MAX_AGE):
+        return "quote_age"
+    return None
+
+
+def _open_score(total: int, minute: int | None) -> bool:
+    return total <= POOL_MAX_PERIOD_GOALS and _minute_in(
+        minute, POOL_MIN_MINUTE, POOL_MAX_MINUTE
+    )
+
+
+def _minute_in(minute: int | None, start: int, end: int) -> bool:
+    return minute is not None and start <= minute <= end
+
+
+_MOVE_MIN = timedelta(minutes=5)
+_MOVE_MAX = timedelta(minutes=12)
+
+
+def over_odd_change(
+    current_odd: Decimal,
+    current_at: datetime,
+    rows: Sequence[tuple[datetime, Decimal]],
+) -> Decimal | None:
+    """Current Over minus the earliest price 5–12 minutes earlier.
+
+    ``rows`` are already the same fixture, score and N+0.5 line.
+    """
+    if current_at.tzinfo is None:
+        return None
+    earlier: datetime | None = None
+    price: Decimal | None = None
+    for captured, odd in rows:
+        if captured.tzinfo is None or captured >= current_at:
+            continue
+        age = current_at - captured
+        if age < _MOVE_MIN or age > _MOVE_MAX:
+            continue
+        if earlier is None or captured < earlier:
+            earlier = captured
+            price = odd
+    if price is None:
+        return None
+    return (current_odd - price).quantize(_ODD_QUANTUM, rounding=ROUND_HALF_UP)
 
 
 def prompt_gate_misses(
