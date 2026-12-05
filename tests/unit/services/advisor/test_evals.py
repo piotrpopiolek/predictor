@@ -385,3 +385,37 @@ def test_case_prices_match_the_no_vig_probability_the_prompt_shows() -> None:
         ).fair_probability()
         assert fair is not None
         assert fair > 0
+
+
+def test_replay_pick_keeps_the_matching_line_and_caps_each_pool() -> None:
+    from types import SimpleNamespace
+
+    from predictor.advisor.evals import _pick_replay
+
+    def row(
+        fixture_id: int,
+        home: int,
+        away: int,
+        handicap: str,
+        league: str = "League",
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            fixture_id=fixture_id,
+            home_goals=home,
+            away_goals=away,
+            elapsed_minutes=60,
+            handicap=handicap,
+            league_type=league,
+        )
+
+    quotes = [row(index, 2, 0, "2.5") for index in range(31)]
+    quotes.append(row(100, 2, 0, "1.5"))
+    quotes.append(row(200, 1, 1, "2.5", "Cup"))
+    quotes.append(row(300, 0, 1, "1.5", "Cup"))
+    picked = _pick_replay(quotes, {200: Decimal("1.400")}, {300: "home"})
+    labels = [label for label, _item in picked]
+    assert labels.count("a") == 30
+    assert "b" in labels
+    assert "c" in labels
+    kept = [item for _label, item in picked]
+    assert all(item.handicap != "1.5" or item.fixture_id == 300 for item in kept)

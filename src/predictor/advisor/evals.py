@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import Numeric, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from predictor.constants import FINISHED_FIXTURE_STATUSES
@@ -30,7 +30,11 @@ from predictor.schemas.advisor import AdvisorSettings, LlmDecision
 from predictor.schemas.settings import Settings
 from predictor.services.advisor.budget import call_cost
 from predictor.services.advisor.cycle import CycleCandidate
-from predictor.services.advisor.domain import REGULATION_OVER_UNDER, LineQuote
+from predictor.services.advisor.domain import (
+    REGULATION_OVER_UNDER,
+    LineQuote,
+    over_line_matches,
+)
 from predictor.services.advisor.evals import (
     EvalMetrics,
     ModelCall,
@@ -59,8 +63,9 @@ _CASES = (
     Path(__file__).resolve().parents[1] / "services" / "advisor" / "eval_cases.json"
 )
 _QUOTE = datetime(2026, 1, 1, tzinfo=UTC)
-_REPLAY_LIMIT = 240
+_CANDIDATES = 1200
 _PER_POOL = 30
+_HANDICAP = r"^[0-9]+([.,][0-9]+)?$"
 _RULES = {
     "a": "diff2_league",
     "b": "high_o25_draw",
@@ -86,10 +91,15 @@ async def _run(mode: str) -> int:
     )
     schema = response_json_schema(LlmDecision)
     notes: tuple[str, ...] = ()
+    metrics: EvalMetrics
     if mode == "golden":
         metrics, notes = await _golden(provider, settings, schema)
     else:
-        metrics = await _replay(provider, settings, schema)
+        loaded = await _replay(provider, settings, schema)
+        if loaded is None:
+            print("replay sample is empty", file=sys.stderr)
+            return 2
+        metrics = loaded
     for note in notes:
         print(note)
     print(_render(metrics), end="")
@@ -131,11 +141,10 @@ async def _golden(
 
 async def _replay(
     provider: GeminiProvider, settings: AdvisorSettings, schema: Mapping[str, Any]
-) -> EvalMetrics:
+) -> EvalMetrics | None:
     rows = await _load_replay()
     if not rows:
-        print("replay sample is empty", file=sys.stderr)
-        return EvalMetrics(portfolio_yield=Decimal("0"), delayed_yield=Decimal("0"))
+        return None
     calls: list[ModelCall] = []
     spent = Decimal("0")
     for spec in rows:
@@ -314,25 +323,18 @@ async def _load_replay() -> list[dict[str, Any]]:
             ids = [int(row.fixture_id) for row in quotes]
             prematch = await _prematch_over(session, ids)
             favorites = await _favorites(session, ids)
-            reds, late = await _events(session, quotes)
-            shots = await _shots_1h(session, ids)
+            picked = _pick_replay(quotes, prematch, favorites)
+            if not picked:
+                return []
+            chosen = [row for _label, row in picked]
+            reds, late = await _events(session, chosen)
+            shots = await _shots_1h(session, [int(row.fixture_id) for row in chosen])
     finally:
         await engine.dispose()
     buckets: dict[str, list[dict[str, Any]]] = {"a": [], "b": [], "c": []}
-    for row in quotes:
+    for label, row in picked:
         home = int(row.home_goals)
         away = int(row.away_goals)
-        minute = int(row.elapsed_minutes)
-        label = pool_label(
-            league_type=str(row.league_type or ""),
-            goals_home=home,
-            goals_away=away,
-            minute=minute,
-            prematch_over25=prematch.get(int(row.fixture_id)),
-            favorite_trailing=_favorite_trails(row, favorites),
-        )
-        if label is None or len(buckets[label]) >= _PER_POOL:
-            continue
         red = reds.get(int(row.fixture_id), (0, 0))
         buckets[label].append(
             {
@@ -340,7 +342,7 @@ async def _load_replay() -> list[dict[str, Any]]:
                 "fixture_id": int(row.fixture_id),
                 "strategy": label,
                 "rule": _RULES[label],
-                "minute": minute,
+                "minute": int(row.elapsed_minutes),
                 "goals_home": home,
                 "goals_away": away,
                 "odd": str(row.odd),
@@ -356,45 +358,78 @@ async def _load_replay() -> list[dict[str, Any]]:
 
 
 async def _quotes(session: AsyncSession) -> Sequence[Any]:
-    latest = (
+    """One latest Over N+0.5 quote per finished match, newest first."""
+    scored = cast(FixtureOddsLive.home_goals, Numeric(6, 1)) + cast(
+        FixtureOddsLive.away_goals, Numeric(6, 1)
+    )
+    one_each = (
         select(
-            FixtureOddsLive.fixture_id,
-            func.max(FixtureOddsLive.captured_at).label("captured_at"),
+            FixtureOddsLive.fixture_id.label("fixture_id"),
+            FixtureOddsLive.odd.label("odd"),
+            FixtureOddsLive.handicap.label("handicap"),
+            FixtureOddsLive.home_goals.label("home_goals"),
+            FixtureOddsLive.away_goals.label("away_goals"),
+            FixtureOddsLive.elapsed_minutes.label("elapsed_minutes"),
+            FixtureOddsLive.captured_at.label("captured_at"),
+            Fixture.goals_home_fulltime.label("full_home"),
+            Fixture.goals_away_fulltime.label("full_away"),
+            Fixture.home_team_id.label("home_team_id"),
+            League.type.label("league_type"),
         )
         .join(OddsLiveBet, OddsLiveBet.id == FixtureOddsLive.bet_id)
+        .join(Fixture, Fixture.id == FixtureOddsLive.fixture_id)
+        .join(League, League.id == Fixture.league_id)
         .where(func.lower(OddsLiveBet.name) == REGULATION_OVER_UNDER)
         .where(func.lower(FixtureOddsLive.value_label) == "over")
         .where(FixtureOddsLive.elapsed_minutes.between(50, 75))
         .where(FixtureOddsLive.home_goals.is_not(None))
         .where(FixtureOddsLive.away_goals.is_not(None))
-        .group_by(FixtureOddsLive.fixture_id)
-        .subquery()
-    )
-    result = await session.execute(
-        select(
-            FixtureOddsLive.fixture_id,
-            FixtureOddsLive.odd,
-            FixtureOddsLive.home_goals,
-            FixtureOddsLive.away_goals,
-            FixtureOddsLive.elapsed_minutes,
-            Fixture.goals_home_fulltime.label("full_home"),
-            Fixture.goals_away_fulltime.label("full_away"),
-            Fixture.home_team_id,
-            League.type.label("league_type"),
+        .where(FixtureOddsLive.handicap.op("~")(_HANDICAP))
+        .where(
+            cast(func.replace(FixtureOddsLive.handicap, ",", "."), Numeric(6, 2))
+            == scored + Decimal("0.5")
         )
-        .join(
-            latest,
-            (FixtureOddsLive.fixture_id == latest.c.fixture_id)
-            & (FixtureOddsLive.captured_at == latest.c.captured_at),
-        )
-        .join(Fixture, Fixture.id == FixtureOddsLive.fixture_id)
-        .join(League, League.id == Fixture.league_id)
         .where(Fixture.status_short.in_(tuple(FINISHED_FIXTURE_STATUSES)))
         .where(Fixture.goals_home_fulltime.is_not(None))
         .where(Fixture.goals_away_fulltime.is_not(None))
-        .limit(_REPLAY_LIMIT)
+        .distinct(FixtureOddsLive.fixture_id)
+        .order_by(FixtureOddsLive.fixture_id, FixtureOddsLive.captured_at.desc())
+        .subquery()
+    )
+    result = await session.execute(
+        select(one_each).order_by(one_each.c.captured_at.desc()).limit(_CANDIDATES)
     )
     return result.all()
+
+
+def _pick_replay(
+    quotes: Sequence[Any],
+    prematch: Mapping[int, Decimal],
+    favorites: Mapping[int, str],
+) -> list[tuple[str, Any]]:
+    """Keep the newest quote in each pool, and at most ``_PER_POOL`` of them."""
+    counts = {"a": 0, "b": 0, "c": 0}
+    picked: list[tuple[str, Any]] = []
+    for row in quotes:
+        home = int(row.home_goals)
+        away = int(row.away_goals)
+        if not over_line_matches("Over", str(row.handicap), home + away):
+            continue
+        label = pool_label(
+            league_type=str(row.league_type or ""),
+            goals_home=home,
+            goals_away=away,
+            minute=int(row.elapsed_minutes),
+            prematch_over25=prematch.get(int(row.fixture_id)),
+            favorite_trailing=_favorite_trails(row, favorites),
+        )
+        if label is None or counts[label] >= _PER_POOL:
+            continue
+        counts[label] += 1
+        picked.append((label, row))
+        if all(count >= _PER_POOL for count in counts.values()):
+            break
+    return picked
 
 
 async def _prematch_over(
