@@ -55,10 +55,12 @@ from predictor.services.advisor.tick import (
     restore_window,
     run_tick,
 )
+from predictor.services.live_board.sql import list_live_matches
 
 NOW = datetime(2026, 10, 18, 20, 0, tzinfo=UTC)
 _PREMATCH_BOOK = 9_701
 _PREMATCH_BET = 9_702
+_PROCESS_LLM = "process-tick-llm"
 
 
 class _Provider:
@@ -630,7 +632,7 @@ async def test_retired_strategy_does_not_block_the_named_sandbox() -> None:
             assert again.strategy_id == book.strategy_id
     finally:
         async with factory() as session, session.begin():
-            await _drop_strategies(session, ("retired-llm", LLM_NAME))
+            await _drop_strategies(session, ("retired-llm",))
         await engine.dispose()
 
 
@@ -689,7 +691,7 @@ async def test_empty_board_does_not_call_the_model() -> None:
     factory = make_session_factory(engine)
     provider = _Provider()
     try:
-        called = await run_tick(
+        called = await _isolated_tick(
             engine,
             factory,
             provider,
@@ -701,7 +703,7 @@ async def test_empty_board_does_not_call_the_model() -> None:
         assert provider.calls == 0
     finally:
         async with factory() as session, session.begin():
-            await _drop_strategies(session)
+            await _drop_strategies(session, (_PROCESS_LLM,))
         await engine.dispose()
 
 
@@ -731,15 +733,19 @@ async def test_lone_candidate_calls_the_model() -> None:
         async with factory() as session, session.begin():
             await _seed_live(session, 880_751, odd="1.700")
         assert (
-            await run_tick(engine, factory, provider, _settings(), window, NOW) is False
+            await _isolated_tick(
+                engine, factory, provider, _settings(), window, NOW, 880_754
+            )
+            is False
         )
-        called = await run_tick(
+        called = await _isolated_tick(
             engine,
             factory,
             provider,
             _settings(),
             window,
             NOW + timedelta(seconds=20),
+            880_754,
         )
         assert called is True
         assert provider.calls == 1
@@ -824,15 +830,27 @@ async def test_score_mismatch_outside_llm_gate_does_not_enqueue() -> None:
                 )
             )
         assert (
-            await run_tick(engine, factory, provider, _settings(), window, NOW) is False
+            await _isolated_tick(
+                engine,
+                factory,
+                provider,
+                _settings(),
+                window,
+                NOW,
+                880_764,
+                880_774,
+            )
+            is False
         )
-        called = await run_tick(
+        called = await _isolated_tick(
             engine,
             factory,
             provider,
             _settings(),
             window,
             NOW + timedelta(seconds=20),
+            880_764,
+            880_774,
         )
         assert called is True
         assert provider.calls == 1
@@ -1037,29 +1055,34 @@ async def test_a_stable_set_calls_the_model_once() -> None:
         async with factory() as session, session.begin():
             await _seed_live(session, 880_701)
         assert (
-            await run_tick(engine, factory, provider, _settings(), window, NOW) is False
+            await _isolated_tick(
+                engine, factory, provider, _settings(), window, NOW, 880_704
+            )
+            is False
         )
         assert provider.calls == 0
         assert (
-            await run_tick(
+            await _isolated_tick(
                 engine,
                 factory,
                 provider,
                 _settings(),
                 window,
                 NOW + timedelta(seconds=20),
+                880_704,
             )
             is True
         )
         assert provider.calls == 1
         assert (
-            await run_tick(
+            await _isolated_tick(
                 engine,
                 factory,
                 provider,
                 _settings(),
                 window,
                 NOW + timedelta(seconds=40),
+                880_704,
             )
             is False
         )
@@ -1108,38 +1131,54 @@ async def test_below_threshold_sends_the_same_set_again() -> None:
             await _seed_live(session, 880_731, odd="1.450")
             await _seed_live(session, 880_741, odd="1.450")
         assert (
-            await run_tick(engine, factory, provider, _settings(), window, NOW) is False
+            await _isolated_tick(
+                engine,
+                factory,
+                provider,
+                _settings(),
+                window,
+                NOW,
+                880_734,
+                880_744,
+            )
+            is False
         )
-        first = await run_tick(
+        first = await _isolated_tick(
             engine,
             factory,
             provider,
             _settings(),
             window,
             NOW + timedelta(seconds=20),
+            880_734,
+            880_744,
         )
         assert first is True
         assert provider.calls == 1
         assert window.fired is False
         assert (
-            await run_tick(
+            await _isolated_tick(
                 engine,
                 factory,
                 provider,
                 _settings(),
                 window,
                 NOW + timedelta(seconds=30),
+                880_734,
+                880_744,
             )
             is False
         )
         assert provider.calls == 1
-        second = await run_tick(
+        second = await _isolated_tick(
             engine,
             factory,
             provider,
             _settings(),
             window,
             NOW + timedelta(seconds=40),
+            880_734,
+            880_744,
         )
         assert second is True
         assert provider.calls == 2
@@ -1160,27 +1199,31 @@ async def test_budget_block_leaves_the_set_for_the_next_tick() -> None:
         async with factory() as session, session.begin():
             await _seed_live(session, 880_711)
         assert (
-            await run_tick(engine, factory, provider, _tight_budget(), window, NOW)
+            await _isolated_tick(
+                engine, factory, provider, _tight_budget(), window, NOW, 880_714
+            )
             is False
         )
-        blocked = await run_tick(
+        blocked = await _isolated_tick(
             engine,
             factory,
             provider,
             _tight_budget(),
             window,
             NOW + timedelta(seconds=20),
+            880_714,
         )
         assert blocked is False
         assert provider.calls == 0
         assert window.fired is False
-        called = await run_tick(
+        called = await _isolated_tick(
             engine,
             factory,
             provider,
             _settings(),
             window,
             NOW + timedelta(seconds=21),
+            880_714,
         )
         assert called is True
         assert provider.calls == 1
@@ -1188,6 +1231,64 @@ async def test_budget_block_leaves_the_set_for_the_next_tick() -> None:
         async with factory() as session, session.begin():
             await _drop_live(session, 880_711)
         await engine.dispose()
+
+
+async def _isolated_tick(
+    engine,
+    factory,
+    provider,
+    settings,
+    window: CandidateWindow,
+    now: datetime,
+    *fixture_ids: int,
+) -> bool:
+    """Run one tick for a private book and only the seeded fixtures."""
+    async with factory() as session, session.begin():
+        strategy_id = await _process_book(session)
+    if fixture_ids:
+        wanted = set(fixture_ids)
+        matches = [
+            match
+            for match in await list_live_matches(engine)
+            if match.fixture_id in wanted
+        ]
+    else:
+        matches = []
+    return await run_tick(
+        engine,
+        factory,
+        provider,
+        settings,
+        window,
+        now,
+        only_strategy_ids=frozenset({strategy_id}),
+        live_matches=matches,
+    )
+
+
+async def _process_book(session) -> int:
+    row = await session.scalar(
+        select(AdvisorStrategy).where(AdvisorStrategy.name == _PROCESS_LLM)
+    )
+    if row is None:
+        row = AdvisorStrategy(name=_PROCESS_LLM, kind="llm", status="sandbox")
+        session.add(row)
+        await session.flush()
+        session.add(
+            AdvisorStrategyVersion(
+                strategy_id=row.id,
+                version_no=1,
+                prompt_version=PROMPT_VERSION,
+                min_combined_odd=Decimal("1.600"),
+                max_legs=3,
+                max_minute_regulation=83,
+                max_minute_extra=110,
+                wait_minutes=10,
+                candidate_rules=["favorite_losing", "tie_deficit"],
+            )
+        )
+        await session.flush()
+    return int(row.id)
 
 
 async def _seed_live(session, base: int, *, odd: str = "1.850") -> None:
@@ -1263,7 +1364,7 @@ async def _seed_live(session, base: int, *, odd: str = "1.850") -> None:
 
 async def _drop_live(session, base: int) -> None:
     league, home, away, fixture = base, base + 1, base + 2, base + 3
-    await _drop_strategies(session)
+    await _drop_strategies(session, (_PROCESS_LLM,))
     await session.execute(
         delete(FixtureOddsLive).where(FixtureOddsLive.fixture_id == fixture)
     )

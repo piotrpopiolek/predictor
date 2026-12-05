@@ -228,12 +228,19 @@ async def run_tick(
     traces: TraceSink | None = None,
     redact_secrets: tuple[str, ...] = (),
     staging: LegStaging | None = None,
+    only_strategy_ids: frozenset[int] | None = None,
+    live_matches: Sequence[LiveMatch] | None = None,
 ) -> bool:
-    """Place baseline coupons and, when the window is due, call the model once.
+    """Place baseline coupons and call each due strategy once.
 
-    Returns whether the model was called.
+    Returns whether the model was called. ``only_strategy_ids`` and
+    ``live_matches`` keep a test on its own books and fixtures.
     """
-    matches = await list_live_matches(engine)
+    matches = (
+        list(live_matches)
+        if live_matches is not None
+        else await list_live_matches(engine)
+    )
     legs = await load_first_legs(engine, matches)
     openings = await load_opening_leg_ids(engine, matches)
     selected = board_snapshots(matches, legs, openings)
@@ -242,6 +249,10 @@ async def run_tick(
             await release_funded_strategies(session)
             baseline = await ensure_strategy(session, BASELINE_NAME, "baseline")
             books = await _active_llm(session)
+            if only_strategy_ids is not None:
+                books = [
+                    book for book in books if book.strategy_id in only_strategy_ids
+                ]
             quotes = await latest_over_under(
                 session,
                 [match.fixture_id for match in matches],
@@ -296,13 +307,28 @@ async def run_tick(
                     fixture_id: frozenset(item.sub_id for item in rows if item.sub_id)
                     for fixture_id, rows in changes.items()
                 }
-                prepared.append((book, candidates, opened, marks, subs))
+                prepared.append(
+                    (
+                        book,
+                        snaps,
+                        candidates,
+                        opened,
+                        marks,
+                        subs,
+                        prompt_gate,
+                        quote_age,
+                    )
+                )
             reco_open = await open_recommendation_fixtures(session)
             ignored = frozenset(await untracked_league_ids(session))
             coupons_today, loss_today = (0, Decimal("0"))
             if recommendation is not None:
                 coupons_today, loss_today = await recommendation_usage(session, now)
-        if baseline.status in _ACTIVE and baseline_candidates:
+        if (
+            only_strategy_ids is None
+            and baseline.status in _ACTIVE
+            and baseline_candidates
+        ):
             await place_baseline(
                 session,
                 strategy_id=baseline.strategy_id,
@@ -332,7 +358,16 @@ async def run_tick(
         windows = extra_windows if extra_windows is not None else {}
         detail_cache: dict[int, dict[str, Any]] = {}
         odd_cache: dict[int, Decimal] = {}
-        for index, (book, candidates, opened, marks, subs) in enumerate(prepared):
+        for index, (
+            book,
+            snaps,
+            candidates,
+            opened,
+            marks,
+            subs,
+            prompt_gate,
+            quote_age,
+        ) in enumerate(prepared):
             if index == 0:
                 own = window
             else:
@@ -354,10 +389,12 @@ async def run_tick(
                 engine,
                 factory,
                 book,
-                selected,
+                snaps,
                 quotes,
                 now,
                 candidates=candidates,
+                apply_prompt_gate=prompt_gate,
+                max_quote_age=quote_age,
             )
             if refreshed is None:
                 continue
@@ -443,6 +480,8 @@ async def _refresh_before_llm(
     candidates: tuple[CycleCandidate, ...],
     monotonic: Callable[[], float] | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
+    apply_prompt_gate: bool = True,
+    max_quote_age: timedelta = QUOTE_MAX_AGE,
 ) -> (
     tuple[
         tuple[MatchSnapshot, ...],
@@ -472,7 +511,6 @@ async def _refresh_before_llm(
         )
         if waited is None:
             return None
-        selected, quotes = waited
     async with factory() as session, session.begin():
         quotes = await latest_over_under(
             session,
@@ -480,7 +518,16 @@ async def _refresh_before_llm(
         )
         if fixtures_needing_odds_refresh(selected, quotes, only=llm_ids):
             return None
-        candidates = await _playable(session, book, selected, quotes, now, for_llm=True)
+        candidates = await _playable(
+            session,
+            book,
+            selected,
+            quotes,
+            now,
+            for_llm=True,
+            apply_prompt_gate=apply_prompt_gate,
+            max_quote_age=max_quote_age,
+        )
         opened = await open_fixture_ids(session, book.strategy_id)
     return selected, quotes, candidates, opened
 
