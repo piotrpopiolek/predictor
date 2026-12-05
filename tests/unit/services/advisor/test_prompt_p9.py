@@ -120,6 +120,7 @@ def test_render_v9_prompt_uses_no_vig_and_removes_coupon_assembly() -> None:
     assert "0.88" not in prompt
     assert "fair_prob_pct" in prompt
     assert "detail.stats_2h" in prompt
+    assert "table_context.split and table_context.moves are Polish" in prompt
     assert "odd_change_10m" in prompt
     assert "empty coupons list []" in prompt
     assert "diff2_league" in prompt

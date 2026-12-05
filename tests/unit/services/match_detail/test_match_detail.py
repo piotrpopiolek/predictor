@@ -919,7 +919,7 @@ def test_match_detail_as_llm_dict_computes_2h_stats_delta() -> None:
     )
     payload = detail.as_llm_dict()
     assert payload["stats_2h"] == {
-        "shots_on": {"home": "3", "away": "0"},
+        "shots_on": {"home": "3", "away": None},
         "shots": {"home": "4", "away": "0"},
         "shots_inside_box": {"home": "3", "away": "1"},
         "corners": {"home": "2", "away": "0"},
@@ -927,6 +927,23 @@ def test_match_detail_as_llm_dict_computes_2h_stats_delta() -> None:
     }
     assert "possession" not in payload["stats_2h"]
     assert "fouls" not in payload["stats_2h"]
+
+
+def test_match_detail_as_llm_dict_omits_negative_2h_delta() -> None:
+    detail = replace(
+        _detail(),
+        stats=(
+            DetailStat("Strzały celne", "3", "1", stat_type="Shots on Goal"),
+            DetailStat("xG", "0.40", "1.20", stat_type="expected_goals"),
+        ),
+        stats_1h=(
+            DetailStat("Strzały celne", "5", "4", stat_type="Shots on Goal"),
+            DetailStat("xG", "0.90", "0.20", stat_type="expected_goals"),
+        ),
+    )
+    payload = detail.as_llm_dict()
+    assert "shots_on" not in payload["stats_2h"]
+    assert payload["stats_2h"]["xg"] == {"home": None, "away": "1.00"}
 
 
 def test_match_detail_as_llm_dict_prefers_direct_2h_stats() -> None:

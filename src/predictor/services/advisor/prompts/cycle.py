@@ -341,7 +341,8 @@ def _instructions_v9() -> str:
             "team goal form, lineup strength, attack subs, plus pre-match "
             "predictions (advice, expected_home, expected_away, pct_draw, "
             "comparison with Polish labels: Atak, Obrona, H2H, Forma, Gole, "
-            "Ogółem, Poisson).",
+            "Ogółem, Poisson). table_context.split and table_context.moves "
+            "are Polish sentences about the points split and rank moves.",
             "Reply with JSON only, no markdown, matching the response schema. "
             "Do not add fields and do not output an odd. Decide each listed "
             "fixture_id exactly once, and set coupons to [].",

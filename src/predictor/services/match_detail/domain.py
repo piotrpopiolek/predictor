@@ -407,7 +407,11 @@ def _llm_stats_2h(
     stats_1h: Sequence[DetailStat],
     stats_2h: Sequence[DetailStat],
 ) -> dict[str, dict[str, str | None]]:
-    """Second-half volume stats: direct 2H rows when present, else FT - 1H."""
+    """Second-half volume stats: direct 2H rows when present, else FT - 1H.
+
+    A negative FT - 1H difference is a vendor correction, not a real drop
+    to zero, so that side is omitted.
+    """
     if status_short in _LLM_BEFORE_2H:
         return {}
     direct = {item.stat_type: item for item in stats_2h}
@@ -449,7 +453,9 @@ def _stat_delta(
     h1 = _parse_stat_decimal(h1_raw)
     if ft is None or h1 is None:
         return None
-    diff = max(Decimal(0), ft - h1)
+    diff = ft - h1
+    if diff < 0:
+        return None
     if as_decimal or diff != diff.to_integral_value():
         return f"{diff.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
     return str(int(diff))
