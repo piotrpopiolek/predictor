@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import (
     func,
@@ -18,6 +18,7 @@ from sqlalchemy.orm import aliased
 
 from predictor.constants import FINISHED_FIXTURE_STATUSES
 from predictor.models.catalog import (
+    OddsBet,
     OddsLiveBet,
     Player,
 )
@@ -30,7 +31,7 @@ from predictor.models.fixtures import (
     Fixture,
     Team,
 )
-from predictor.models.odds import FixtureOddsLive
+from predictor.models.odds import FixtureOdds, FixtureOddsLive
 from predictor.models.predictions import (
     Prediction,
     PredictionH2H,
@@ -58,6 +59,7 @@ from predictor.services.match_detail.domain import (
     MatchDetail,
     OddsMarket,
     StandingSlot,
+    _fmt_odd,
     _handicap_num,
     _none_from_next_goal,
     _none_odd,
@@ -126,7 +128,7 @@ async def load_match_detail(engine: AsyncEngine, fixture_id: int) -> MatchDetail
         return None
     async with AsyncSession(engine, expire_on_commit=False) as session:
         events = await _events(session, match)
-        stats = await _stats(session, match)
+        stats, stats_1h, stats_2h = await _stats_by_period(session, match)
         home_xi, away_xi, home_bench, away_bench = await _lineup(session, match)
         home_strength = await _lineup_strength(session, match, len(home_xi), home=True)
         away_strength = await _lineup_strength(session, match, len(away_xi), home=False)
@@ -137,6 +139,8 @@ async def load_match_detail(engine: AsyncEngine, fixture_id: int) -> MatchDetail
         markets = await _live_markets(session, match)
         attack_subs = await _attack_subs(session, match)
         goal_price = await _goal_price(session, match)
+        prematch_over25 = await _prematch_over25(session, fixture_id)
+        league_avg_goals = await _league_avg_goals(session, match)
     advice = None
     expected_home = None
     expected_away = None
@@ -169,6 +173,10 @@ async def load_match_detail(engine: AsyncEngine, fixture_id: int) -> MatchDetail
         attack_subs=tuple(attack_subs),
         goal_price=goal_price,
         form_results=form_results,
+        stats_1h=tuple(stats_1h),
+        stats_2h=tuple(stats_2h),
+        prematch_over25=prematch_over25,
+        league_avg_goals=league_avg_goals,
     )
 
 
@@ -363,25 +371,49 @@ async def _attack_subs(session: AsyncSession, match: LiveMatch) -> list[AttackCh
     )
 
 
-async def _stats(session: AsyncSession, match: LiveMatch) -> list[DetailStat]:
+_OVER25_MARKET = "goals over/under"
+_OVER25_LABEL = "over 2.5"
+_LEAGUE_GOAL_SAMPLE = 50
+_STAT_PERIODS = ("FT", "1H", "2H")
+
+
+async def _stats_by_period(
+    session: AsyncSession, match: LiveMatch
+) -> tuple[list[DetailStat], list[DetailStat], list[DetailStat]]:
     rows = (
         await session.execute(
             select(
+                FixtureStatistic.period,
                 FixtureStatistic.team_id,
                 FixtureStatistic.stat_type,
                 FixtureStatistic.stat_value,
             ).where(
                 FixtureStatistic.fixture_id == match.fixture_id,
-                FixtureStatistic.period == "FT",
+                FixtureStatistic.period.in_(_STAT_PERIODS),
             )
         )
     ).all()
-    paired: dict[str, dict[str, str | None]] = {}
-    for team_id, stat_type, value in rows:
+    by_period: dict[str, dict[str, dict[str, str | None]]] = {
+        period: {} for period in _STAT_PERIODS
+    }
+    for period, team_id, stat_type, value in rows:
+        bucket = by_period.get(str(period))
+        if bucket is None:
+            continue
         side = "home" if int(team_id) == match.home_team_id else "away"
-        paired.setdefault(str(stat_type), {"home": None, "away": None})[side] = _blank(
+        bucket.setdefault(str(stat_type), {"home": None, "away": None})[side] = _blank(
             value
         )
+    return (
+        _ordered_stats(by_period["FT"]),
+        _ordered_stats(by_period["1H"]),
+        _ordered_stats(by_period["2H"]),
+    )
+
+
+def _ordered_stats(
+    paired: dict[str, dict[str, str | None]],
+) -> list[DetailStat]:
     ordered = [name for name in _STAT_ORDER if name in paired]
     ordered.extend(sorted(name for name in paired if name not in _STAT_ORDER))
     return [
@@ -393,6 +425,41 @@ async def _stats(session: AsyncSession, match: LiveMatch) -> list[DetailStat]:
         )
         for name in ordered
     ]
+
+
+async def _prematch_over25(session: AsyncSession, fixture_id: int) -> str | None:
+    average = await session.scalar(
+        select(func.avg(FixtureOdds.odd))
+        .join(OddsBet, OddsBet.id == FixtureOdds.bet_id)
+        .where(FixtureOdds.fixture_id == fixture_id)
+        .where(func.lower(OddsBet.name) == _OVER25_MARKET)
+        .where(func.lower(FixtureOdds.value_label) == _OVER25_LABEL)
+    )
+    if average is None:
+        return None
+    return _fmt_odd(Decimal(str(average)))
+
+
+async def _league_avg_goals(session: AsyncSession, match: LiveMatch) -> str | None:
+    if match.league_id <= 0:
+        return None
+    total = Fixture.goals_home_fulltime + Fixture.goals_away_fulltime
+    stmt = (
+        select(func.avg(total), func.count())
+        .where(Fixture.league_id == match.league_id)
+        .where(Fixture.status_short.in_(tuple(FINISHED_FIXTURE_STATUSES)))
+        .where(Fixture.id != match.fixture_id)
+        .where(Fixture.goals_home_fulltime.is_not(None))
+        .where(Fixture.goals_away_fulltime.is_not(None))
+    )
+    if match.kickoff is not None:
+        stmt = stmt.where(Fixture.date < match.kickoff)
+    row = (await session.execute(stmt)).one()
+    average, count = row[0], int(row[1] or 0)
+    if average is None or count < _LEAGUE_GOAL_SAMPLE:
+        return None
+    quantized = Decimal(str(average)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{quantized:.2f}"
 
 
 async def _lineup(session: AsyncSession, match: LiveMatch) -> tuple[

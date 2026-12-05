@@ -167,6 +167,7 @@ def playable_candidate(
         candidate_rule=match.rule,
         odd=quote.odd,
         n=play.n,
+        under_odd=quote.under_odd,
     )
 
 

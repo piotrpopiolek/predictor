@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from predictor.constants import (
@@ -154,6 +154,10 @@ class MatchDetail:
     form_results: tuple[tuple[str, tuple[DetailH2H, ...]], ...] = ()
     home_strength: LineupStrength | None = None
     away_strength: LineupStrength | None = None
+    stats_1h: tuple[DetailStat, ...] = ()
+    stats_2h: tuple[DetailStat, ...] = ()
+    prematch_over25: str | None = None
+    league_avg_goals: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Full match-page payload (same sections as /live/match/{id})."""
@@ -209,12 +213,16 @@ class MatchDetail:
     def as_llm_dict(self) -> dict[str, Any]:
         """Compact next-goal Over context for the LLM prompt.
 
-        Drops table, markets, H2H, form lists, XI/bench, logos, scorers,
+        Drops full table, markets, H2H, form lists, XI/bench, logos, scorers,
         clock/status, card events, goal_price, odds metadata, formations,
         and empty/null values. Stats use an English whitelist. Adds derived
-        clock/favorite/last-goal fields. Match-page ``as_dict`` is unchanged.
+        clock/favorite/last-goal, 2H stat deltas, table stakes, prematch O2.5,
+        and league goal averages. Match-page ``as_dict`` is unchanged.
         """
         stats = _llm_stats(self.stats)
+        stats_2h = _llm_stats_2h(
+            self.match.status_short, self.stats, self.stats_1h, self.stats_2h
+        )
         minute = match_minute(
             self.match.status_short, self.match.elapsed, self.match.extra
         )
@@ -237,8 +245,12 @@ class MatchDetail:
                     if item.event_type == "Goal"
                 ],
                 "stats": stats,
-                "stats_available": bool(stats),
+                "stats_2h": stats_2h,
+                "stats_available": bool(stats or stats_2h),
                 **derived,
+                "table_context": _llm_table_context(self.table),
+                "over_2_5_odd": self.prematch_over25,
+                "league_avg_goals": self.league_avg_goals,
                 "home_strength": _compact_optional(
                     _strength_llm_dict(self.home_strength)
                 ),
@@ -263,6 +275,7 @@ class MatchDetail:
 
 _LLM_GOAL_DETAILS = frozenset({"Penalty", "Own Goal"})
 _LLM_EXTRA_TIME = frozenset({"ET", "BT"})
+_LLM_BEFORE_2H = frozenset({"1H", "HT", "NS", "TBD"})
 _LLM_PERIOD_END_REGULATION = 90
 _LLM_PERIOD_END_EXTRA = 120
 _LLM_STAT_KEYS = {
@@ -272,6 +285,13 @@ _LLM_STAT_KEYS = {
     "Corner Kicks": "corners",
     "Ball Possession": "possession",
     "Goalkeeper Saves": "saves",
+    "expected_goals": "xg",
+}
+_LLM_STAT_2H_KEYS = {
+    "Shots on Goal": "shots_on",
+    "Total Shots": "shots",
+    "Shots insidebox": "shots_inside_box",
+    "Corner Kicks": "corners",
     "expected_goals": "xg",
 }
 
@@ -379,6 +399,81 @@ def _llm_stats(stats: Sequence[DetailStat]) -> dict[str, dict[str, str | None]]:
             continue
         out[key] = {"home": item.home, "away": item.away}
     return out
+
+
+def _llm_stats_2h(
+    status_short: str,
+    stats_ft: Sequence[DetailStat],
+    stats_1h: Sequence[DetailStat],
+    stats_2h: Sequence[DetailStat],
+) -> dict[str, dict[str, str | None]]:
+    """Second-half volume stats: direct 2H rows when present, else FT - 1H."""
+    if status_short in _LLM_BEFORE_2H:
+        return {}
+    direct = {item.stat_type: item for item in stats_2h}
+    full = {item.stat_type: item for item in stats_ft}
+    first = {item.stat_type: item for item in stats_1h}
+    out: dict[str, dict[str, str | None]] = {}
+    for stat_type, key in _LLM_STAT_2H_KEYS.items():
+        d_row = direct.get(stat_type)
+        ft_row = full.get(stat_type)
+        h1_row = first.get(stat_type)
+        as_decimal = key == "xg"
+        home = (
+            d_row.home
+            if d_row is not None and d_row.home is not None
+            else _stat_delta(
+                None if ft_row is None else ft_row.home,
+                None if h1_row is None else h1_row.home,
+                as_decimal=as_decimal,
+            )
+        )
+        away = (
+            d_row.away
+            if d_row is not None and d_row.away is not None
+            else _stat_delta(
+                None if ft_row is None else ft_row.away,
+                None if h1_row is None else h1_row.away,
+                as_decimal=as_decimal,
+            )
+        )
+        if home is not None or away is not None:
+            out[key] = {"home": home, "away": away}
+    return out
+
+
+def _stat_delta(
+    ft_raw: str | None, h1_raw: str | None, *, as_decimal: bool
+) -> str | None:
+    ft = _parse_stat_decimal(ft_raw)
+    h1 = _parse_stat_decimal(h1_raw)
+    if ft is None or h1 is None:
+        return None
+    diff = max(Decimal(0), ft - h1)
+    if as_decimal or diff != diff.to_integral_value():
+        return f"{diff.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+    return str(int(diff))
+
+
+def _parse_stat_decimal(raw: str | None) -> Decimal | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        value = Decimal(stripped)
+    except InvalidOperation:
+        return None
+    if not value.is_finite():
+        return None
+    return value
+
+
+def _llm_table_context(table: GroupTable | None) -> dict[str, Any] | None:
+    if table is None:
+        return None
+    return _compact_optional({"split": table.split, "moves": table.moves})
 
 
 def _attack_sub_llm_dict(item: AttackChange) -> dict[str, Any]:

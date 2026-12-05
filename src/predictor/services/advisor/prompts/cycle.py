@@ -22,10 +22,24 @@ from predictor.services.advisor.domain import (
     LLM_WEAK_FAVORITE_ODD,
     MAX_MINUTE_REGULATION,
     MIN_ANALYSIS_ODD,
+    POOL_DRAW_MIN_MINUTE,
+    POOL_HIGH_SCORING_OVER25,
+    POOL_MAX_MINUTE,
+    POOL_MAX_OVERROUND,
+    POOL_MAX_PERIOD_GOALS,
+    POOL_MIN_MINUTE,
+    POOL_MIN_ODD,
+    POOL_QUOTE_MAX_AGE,
     QUOTE_MAX_AGE,
+    RULE_DIFF2_LEAGUE,
+    RULE_FAVORITE_LOSING_V2,
+    RULE_HIGH_O25_DRAW,
+    RULE_TIE_DEFICIT_V2,
+    LineQuote,
 )
 
 PROMPT_VERSION = "p8"
+PROMPT_V9 = "p9"
 
 # minutes_left counts to these period ends. A match drops out of later cycles
 # once the clock passes the last entry minute, so a short break-even still
@@ -37,6 +51,8 @@ _REGULATION_WAIT = _REGULATION_END - MAX_MINUTE_REGULATION
 _EXTRA_WAIT = _EXTRA_END - _MAX_MINUTE_EXTRA
 
 _PCT = Decimal("1")
+_FAIR_PCT = Decimal("0.1")
+_BOOK_QUANTUM = Decimal("0.001")
 _HUNDRED = Decimal("100")
 
 
@@ -211,4 +227,158 @@ def render_cycle_prompt(
         _instructions(min_combined_odd=min_combined_odd, max_legs=max_legs)
         + f" Candidates: {json.dumps(body, ensure_ascii=True)}"
     )
+    return prompt, body
+
+
+def _price_v9(
+    odd: Decimal,
+    *,
+    under_odd: Decimal | None = None,
+    first: _FirstOdd | None = None,
+    odd_change_10m: Decimal | None = None,
+) -> dict[str, str | int]:
+    """No-vig market context for p9. Never includes break-even or tax."""
+    out: dict[str, str | int] = {"odd": str(odd)}
+    if under_odd is not None:
+        quote = LineQuote(odd=odd, tradable=True, captured_at=None, under_odd=under_odd)
+        book = quote.overround()
+        fair = quote.fair_probability()
+        if book is not None and fair is not None:
+            out["under_odd"] = str(under_odd)
+            out["overround"] = str(book.quantize(_BOOK_QUANTUM, rounding=ROUND_HALF_UP))
+            out["fair_prob_pct"] = str(
+                (fair * _HUNDRED).quantize(_FAIR_PCT, rounding=ROUND_HALF_UP)
+            )
+    if first is not None:
+        out["first_odd"] = str(first.odd)
+        if first.minute is not None:
+            out["first_odd_minute"] = int(first.minute)
+    if odd_change_10m is not None:
+        out["odd_change_10m"] = f"{odd_change_10m:+.3f}"
+    return out
+
+
+def _instructions_v9() -> str:
+    quote_seconds = int(POOL_QUOTE_MAX_AGE.total_seconds())
+    return " ".join(
+        (
+            "You evaluate live football matches independently for an Over "
+            "N+0.5 bet (at least one more goal by either team before full "
+            "time in regulation). Judge each match solely on its own "
+            "evidence. Do not compare candidates against each other, do not "
+            "apply tax or coupon rules, and do not assemble coupons: always "
+            "return an empty coupons list []. A separate deterministic engine "
+            "handles coupon assembly and staking from your calibrated "
+            "probabilities.",
+            "Every candidate already passed data-hygiene gates: second half "
+            f"minutes {POOL_MIN_MINUTE} to {POOL_MAX_MINUTE}, at most "
+            f"{POOL_MAX_PERIOD_GOALS} goals scored, live stats present "
+            "(stats_available is true), open Over N+0.5 odd >= "
+            f"{_odd_text(POOL_MIN_ODD)}, quote age <= {quote_seconds} "
+            f"seconds, and two-way overround <= {POOL_MAX_OVERROUND:.3f}. "
+            f"Candidate rules: {RULE_DIFF2_LEAGUE} is a League match with a "
+            "2- or 3-goal lead (2:0, 0:2, 3:0, 0:3); "
+            f"{RULE_HIGH_O25_DRAW} is a 0:0 or 1:1 draw in minutes "
+            f"{POOL_DRAW_MIN_MINUTE} to {POOL_MAX_MINUTE} with pre-match "
+            f"over_2_5_odd < {_odd_text(POOL_HIGH_SCORING_OVER25)}; "
+            f"{RULE_FAVORITE_LOSING_V2} and {RULE_TIE_DEFICIT_V2} are a "
+            "pre-match favourite priced under "
+            f"{_odd_text(LLM_MAX_FAVORITE_ODD)} trailing by 1 goal (or 1 "
+            "goal on aggregate).",
+            "Calibration: price.fair_prob_pct is the bookmaker's no-vig "
+            "probability of another goal with margin removed. Treat "
+            "fair_prob_pct / 100 as your calibrated baseline prior. In an "
+            "average or neutral match, keep estimated_probability close to "
+            "fair_prob_pct / 100 (within roughly +/- 0.03). Move away from "
+            "fair_prob_pct only with concrete second-half evidence in the "
+            "input, and keep adjustments modest and proportional. Never "
+            "inflate estimated_probability to force a bet. All else equal, "
+            "fewer minutes_left strictly lowers the probability of another "
+            "goal.",
+            "Second-half tempo: detail.stats holds full-match cumulative "
+            "totals, whereas detail.stats_2h holds second-half volume only "
+            "(shots_on, shots, shots_inside_box, corners, xg). Always "
+            "prioritise detail.stats_2h to judge current tempo. High "
+            "first-half totals in detail.stats with near-zero detail.stats_2h "
+            "mean the game has died in the second half: classify that as "
+            "low_tempo and reject, never high_shot_volume.",
+            "Price movement: Over odds naturally drift upward as time passes "
+            "without a goal. price.odd_change_10m is the Over price change "
+            "over the last 5 to 12 minutes at the same score. A flat, "
+            "falling, or slowly rising price (odd_change_10m <= +0.08) "
+            "signals market-observed attacking pressure; a steep rise "
+            "(odd_change_10m >= +0.30) signals a flat or dying match. Use "
+            "detail.over_2_5_odd, detail.league_avg_goals, "
+            "detail.table_context (points split and standings moves), "
+            "detail.attack_subs, home_reds, away_reds, and "
+            "minutes_since_last_goal as supporting context.",
+            "Decision meanings: bet when concrete second-half attacking "
+            "evidence puts your true estimated_probability meaningfully above "
+            "fair_prob_pct / 100. wait when the match is open or promising "
+            "rather than dead, but the current price is short or second-half "
+            "pressure needs a few more minutes to confirm — a waited match "
+            "will be re-evaluated automatically. Do not permanently reject an "
+            "open match solely because the price is short. reject when the "
+            "match state itself is poor (low second-half tempo, defensive "
+            "lockdown, sterile possession, or little time left without "
+            "pressure); a rejected score state is not re-evaluated.",
+            "Reason codes must follow strictly from fields present in the "
+            "input: high_shot_volume and low_tempo require stats_available "
+            "and must reflect second-half tempo (stats_2h when present, "
+            "otherwise stats); red_card requires home_reds > 0 or "
+            "away_reds > 0; favorite_pressure requires attacking pressure "
+            "evidence; odd_too_low applies only to a short Over price and "
+            "must never be attached to a bet decision; late_minute applies "
+            "when minutes_left is small; short_favorite requires "
+            "detail.favorite.prematch_odd below "
+            f"{_odd_text(LLM_SHORT_FAVORITE_ODD)} and weak_favorite requires "
+            f"{_odd_text(LLM_WEAK_FAVORITE_ODD)} or higher (use neither "
+            "when absent or between those bounds).",
+            "Each candidate.detail is compact match context: minute, "
+            "minutes_left, favorite (side and prematch_odd), next_goal_odds, "
+            "last_goal and minutes_since_last_goal, Goal events, stats and "
+            "stats_2h, table_context, over_2_5_odd, league_avg_goals, reds, "
+            "team goal form, lineup strength, attack subs, plus pre-match "
+            "predictions (advice, expected_home, expected_away, pct_draw, "
+            "comparison with Polish labels: Atak, Obrona, H2H, Forma, Gole, "
+            "Ogółem, Poisson).",
+            "Reply with JSON only, no markdown, matching the response schema. "
+            "Do not add fields and do not output an odd. Decide each listed "
+            "fixture_id exactly once, and set coupons to [].",
+        )
+    )
+
+
+def render_v9_prompt(
+    candidates: Sequence[CycleCandidate],
+    *,
+    match_details: Mapping[int, dict[str, Any]] | None = None,
+    first_odds: Mapping[int, _FirstOdd] | None = None,
+    odd_changes: Mapping[int, Decimal] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Return the p9 prompt (no-vig, independent scoring) and cycle body."""
+    details = {} if match_details is None else match_details
+    first = {} if first_odds is None else first_odds
+    changes = {} if odd_changes is None else odd_changes
+    body = {
+        "candidates": [
+            {
+                "fixture_id": item.fixture_id,
+                "period": item.period,
+                "goals_home": item.goals_home,
+                "goals_away": item.goals_away,
+                "n": item.n,
+                "candidate_rule": item.candidate_rule,
+                "price": _price_v9(
+                    item.odd,
+                    under_odd=item.under_odd,
+                    first=first.get(item.fixture_id),
+                    odd_change_10m=changes.get(item.fixture_id),
+                ),
+                "detail": details.get(item.fixture_id),
+            }
+            for item in candidates
+        ],
+    }
+    prompt = _instructions_v9() + f" Candidates: {json.dumps(body, ensure_ascii=True)}"
     return prompt, body

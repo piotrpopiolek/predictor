@@ -84,6 +84,7 @@ class CycleCandidate:
     candidate_rule: str
     odd: Decimal
     n: int
+    under_odd: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)

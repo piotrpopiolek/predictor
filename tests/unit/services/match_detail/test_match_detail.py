@@ -19,6 +19,7 @@ from predictor.services.match_detail import (
     DetailH2H,
     DetailPlayer,
     DetailStat,
+    GroupTable,
     MatchDetail,
     StandingSlot,
     _goal_price,
@@ -31,6 +32,11 @@ from predictor.services.match_detail import (
     read_goal_price,
     recent_attack_changes,
     select_display_markets,
+)
+from predictor.services.match_detail.sql import (
+    _league_avg_goals,
+    _prematch_over25,
+    _stats_by_period,
 )
 from predictor.ui import render_match_html, render_match_missing
 
@@ -842,6 +848,9 @@ class _Rows:
     def all(self) -> list[object]:
         return self._rows
 
+    def one(self) -> object:
+        return self._rows[0]
+
 
 class _PriceSession:
     def __init__(self, latest: datetime | None, batches: list[list[object]]) -> None:
@@ -885,3 +894,155 @@ async def test_goal_price_reads_live_rows_and_halftime_line() -> None:
     assert price.over_odd == "1.40"
     markets = await _live_markets(session, match)  # type: ignore[arg-type]
     assert markets == []
+
+
+def test_match_detail_as_llm_dict_computes_2h_stats_delta() -> None:
+    detail = replace(
+        _detail(),
+        stats=(
+            DetailStat("Posiadanie", "55%", "45%", stat_type="Ball Possession"),
+            DetailStat("Strzały celne", "7", "2", stat_type="Shots on Goal"),
+            DetailStat("Strzały", "14", "5", stat_type="Total Shots"),
+            DetailStat("W polu karnym", "9", "3", stat_type="Shots insidebox"),
+            DetailStat("Rzuty rożne", "6", "2", stat_type="Corner Kicks"),
+            DetailStat("xG", "1.85", "0.40", stat_type="expected_goals"),
+            DetailStat("Faule", "12", "11", stat_type="Fouls"),
+        ),
+        stats_1h=(
+            DetailStat("Posiadanie", "60%", "40%", stat_type="Ball Possession"),
+            DetailStat("Strzały celne", "4", "3", stat_type="Shots on Goal"),
+            DetailStat("Strzały", "10", "5", stat_type="Total Shots"),
+            DetailStat("W polu karnym", "6", "2", stat_type="Shots insidebox"),
+            DetailStat("Rzuty rożne", "4", "2", stat_type="Corner Kicks"),
+            DetailStat("xG", "1.10", "0.40", stat_type="expected_goals"),
+        ),
+    )
+    payload = detail.as_llm_dict()
+    assert payload["stats_2h"] == {
+        "shots_on": {"home": "3", "away": "0"},
+        "shots": {"home": "4", "away": "0"},
+        "shots_inside_box": {"home": "3", "away": "1"},
+        "corners": {"home": "2", "away": "0"},
+        "xg": {"home": "0.75", "away": "0.00"},
+    }
+    assert "possession" not in payload["stats_2h"]
+    assert "fouls" not in payload["stats_2h"]
+
+
+def test_match_detail_as_llm_dict_prefers_direct_2h_stats() -> None:
+    detail = replace(
+        _detail(),
+        stats=(DetailStat("Strzały celne", "7", "2", stat_type="Shots on Goal"),),
+        stats_1h=(DetailStat("Strzały celne", "4", "1", stat_type="Shots on Goal"),),
+        stats_2h=(
+            DetailStat("Strzały celne", "5", None, stat_type="Shots on Goal"),
+            DetailStat("xG", "0.95", "0.20", stat_type="expected_goals"),
+        ),
+    )
+    payload = detail.as_llm_dict()
+    assert payload["stats_2h"] == {
+        "shots_on": {"home": "5", "away": "1"},
+        "xg": {"home": "0.95", "away": "0.20"},
+    }
+
+
+def test_match_detail_as_llm_dict_omits_2h_stats_before_second_half_or_without_1h() -> (
+    None
+):
+    first_half = replace(
+        _detail(),
+        match=replace(_detail().match, status_short="1H", elapsed=35),
+        stats=(DetailStat("Strzały celne", "4", "1", stat_type="Shots on Goal"),),
+        stats_1h=(DetailStat("Strzały celne", "4", "1", stat_type="Shots on Goal"),),
+    )
+    assert "stats_2h" not in first_half.as_llm_dict()
+
+    no_1h = replace(
+        _detail(),
+        stats=(DetailStat("Strzały celne", "6", "2", stat_type="Shots on Goal"),),
+    )
+    assert "stats_2h" not in no_1h.as_llm_dict()
+
+
+def test_match_detail_as_llm_dict_stats_available_with_only_2h_stats() -> None:
+    detail = replace(
+        _detail(),
+        stats=(),
+        stats_2h=(DetailStat("Strzały celne", "2", "1", stat_type="Shots on Goal"),),
+    )
+    payload = detail.as_llm_dict()
+    assert payload["stats_available"] is True
+    assert payload["stats_2h"] == {"shots_on": {"home": "2", "away": "1"}}
+
+
+def test_match_detail_as_llm_dict_includes_table_context_over25_and_league_avg() -> (
+    None
+):
+    table = GroupTable(
+        group="Group A",
+        before=(),
+        projected=(),
+        splits=(),
+        heading="Przy wyniku 0–1",
+        split="Saipa +3, Mes Kerman +0",
+        moves="Saipa awansuje na 1.",
+        captured="2026-09-24 12:00",
+    )
+    detail = replace(
+        _detail(),
+        table=table,
+        prematch_over25="1.52",
+        league_avg_goals="2.84",
+    )
+    payload = detail.as_llm_dict()
+    assert "table" not in payload
+    assert payload["table_context"] == {
+        "split": "Saipa +3, Mes Kerman +0",
+        "moves": "Saipa awansuje na 1.",
+    }
+    assert payload["over_2_5_odd"] == "1.52"
+    assert payload["league_avg_goals"] == "2.84"
+    assert payload["match"]["prematch"] == {
+        "home": "2.10",
+        "draw": "3.20",
+        "away": "3.40",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stats_by_period_groups_ft_1h_and_2h() -> None:
+    match = replace(_detail().match, home_team_id=10, away_team_id=20)
+    session = _PriceSession(
+        None,
+        [
+            [
+                ("FT", 10, "Shots on Goal", "6"),
+                ("FT", 20, "Shots on Goal", "2"),
+                ("1H", 10, "Shots on Goal", "4"),
+                ("1H", 20, "Shots on Goal", "1"),
+                ("2H", 10, "expected_goals", "0.65"),
+                ("2H", 20, "expected_goals", "0.10"),
+            ]
+        ],
+    )
+    ft, h1, h2 = await _stats_by_period(session, match)  # type: ignore[arg-type]
+    assert [(s.stat_type, s.home, s.away) for s in ft] == [("Shots on Goal", "6", "2")]
+    assert [(s.stat_type, s.home, s.away) for s in h1] == [("Shots on Goal", "4", "1")]
+    assert [(s.stat_type, s.home, s.away) for s in h2] == [
+        ("expected_goals", "0.65", "0.10")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prematch_over25_and_league_avg_goals_helpers() -> None:
+    match = replace(_detail().match, league_id=39)
+    over25_session = _PriceSession(Decimal("1.524"), [])  # type: ignore[arg-type]
+    assert await _prematch_over25(over25_session, 42) == "1.52"  # type: ignore[arg-type]
+    empty_session = _PriceSession(None, [])
+    assert await _prematch_over25(empty_session, 42) is None  # type: ignore[arg-type]
+
+    small_sample = _PriceSession(None, [[(Decimal("2.90"), 49)]])
+    assert await _league_avg_goals(small_sample, match) is None  # type: ignore[arg-type]
+
+    enough_sample = _PriceSession(None, [[(Decimal("2.846"), 50)]])
+    assert await _league_avg_goals(enough_sample, match) == "2.85"  # type: ignore[arg-type]
